@@ -9,7 +9,8 @@ export async function GET(request: NextRequest) {
     const db = serviceDatabase();
     const { data, error } = await db.from("app_settings").select("ai_model").eq("owner_id", user.id).maybeSingle();
     if (error) throw error;
-    return NextResponse.json({ ...getAIConfiguration(), model: data?.ai_model ?? null });
+    const { configured } = getAIConfiguration();
+    return NextResponse.json({ configured, model: data?.ai_model ?? null });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể tải Settings." }, { status: 401 });
   }
