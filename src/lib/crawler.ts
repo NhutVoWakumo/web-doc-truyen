@@ -27,16 +27,10 @@ export function assertSupportedSource(rawUrl: string) {
 
 export async function crawlChapter(rawUrl: string): Promise<CrawledChapter> {
   const url = assertSupportedSource(rawUrl);
-  const response = await fetch(url, {
-    headers: {
-      "user-agent": "TangThuCac/0.1 (personal reading app; respectful crawler)",
-      accept: "text/html,application/xhtml+xml",
-    },
-    cache: "no-store",
-  });
-  if (!response.ok) throw new Error(`Nguồn trả về HTTP ${response.status}.`);
+  const source = await fetchSource(url);
+  if (source.kind === "reader") return chapterFromReader(url, source.markdown);
 
-  const html = await response.text();
+  const html = source.html;
   const $ = cheerio.load(html);
   $("script, style, noscript, iframe, nav, footer, header").remove();
 
@@ -64,6 +58,46 @@ export async function crawlChapter(rawUrl: string): Promise<CrawledChapter> {
     sourceText: text,
     contentHash: createHash("sha256").update(text).digest("hex"),
     nextChapterUrl,
+  };
+}
+
+async function fetchSource(url: URL): Promise<{ kind: "html"; html: string } | { kind: "reader"; markdown: string }> {
+  try {
+    const response = await fetch(url, {
+      headers: {
+        "user-agent": "TangThuCac/0.1 (personal reading app; respectful crawler)",
+        accept: "text/html,application/xhtml+xml",
+      },
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error(`Nguồn trả về HTTP ${response.status}.`);
+    return { kind: "html", html: await response.text() };
+  } catch (directError) {
+    const readerUrl = `https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`;
+    const response = await fetch(readerUrl, { headers: { accept: "text/plain" }, cache: "no-store" });
+    if (!response.ok) throw directError;
+    return { kind: "reader", markdown: await response.text() };
+  }
+}
+
+function chapterFromReader(url: URL, markdown: string): CrawledChapter {
+  const titleLine = markdown.match(/^Title:\s*(.+)$/m)?.[1]?.trim() || "Chương chưa có tiêu đề";
+  const sourceText = paragraphs(markdown.split(/^Markdown Content:\s*$/m)[1] ?? "");
+  if (sourceText.length < 80) throw new Error("Fallback đọc trang nguồn không trả đủ nội dung chương.");
+  const title = titleLine.split("-")[0]?.trim() || titleLine;
+  const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
+  if (!externalId) throw new Error("Không xác định được mã chương nguồn.");
+
+  return {
+    novelTitle: titleLine.split("-")[1]?.trim() || "Truyện chưa có tên",
+    externalId,
+    number: Number(title.match(/第\s*(\d+)\s*章/)?.[1]) || null,
+    title,
+    sourceUrl: url.toString(),
+    sourceText,
+    contentHash: createHash("sha256").update(sourceText).digest("hex"),
+    // Reader fallback strips navigation. A later manual URL or direct crawl resumes the chain.
+    nextChapterUrl: null,
   };
 }
 
