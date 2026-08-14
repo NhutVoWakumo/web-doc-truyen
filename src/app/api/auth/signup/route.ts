@@ -29,8 +29,8 @@ export async function POST(request: NextRequest) {
     if (normalizedEmail !== allowedEmail) {
       return NextResponse.json({ error: "Email này không được phép tạo tài khoản." }, { status: 403 });
     }
-    if (password.length < 12) {
-      return NextResponse.json({ error: "Mật khẩu cần ít nhất 12 ký tự." }, { status: 400 });
+    if (password.length < 10) {
+      return NextResponse.json({ error: "Mật khẩu cần ít nhất 10 ký tự." }, { status: 400 });
     }
 
     const { error } = await serviceDatabase().auth.admin.createUser({
