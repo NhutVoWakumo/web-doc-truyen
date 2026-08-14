@@ -1,17 +1,16 @@
 import { requireAllowedUser } from "@/lib/access";
-import { crawlBookForward } from "@/lib/book-crawl";
-import { serviceDatabase } from "@/lib/database";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
   try {
     const user = await requireAllowedUser(request);
     const { id } = await context.params;
-    const db = serviceDatabase();
-    const { data: book, error } = await db.from("books").select("id").eq("id", id).eq("owner_id", user.id).single();
+    const { data: book, error } = await user.database.from("books").select("id").eq("id", id).single();
     if (error || !book) return NextResponse.json({ error: "Không tìm thấy truyện." }, { status: 404 });
-    const added = await crawlBookForward(db, id);
-    return NextResponse.json({ added });
+    const { error: jobError } = await user.database.from("crawl_jobs").insert({ book_id: id, requested_by: user.id, source: "manual", kind: "prefetch", max_chapters: 3 });
+    if (jobError?.code === "23505") return NextResponse.json({ queued: false, message: "Đã có job crawl đang chờ hoặc chạy." });
+    if (jobError) throw jobError;
+    return NextResponse.json({ queued: true, message: "Đã xếp hàng lấy tối đa 3 chương mới." });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể crawl truyện." }, { status: 400 });
   }

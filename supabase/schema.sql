@@ -1,4 +1,13 @@
+-- Run this file once in Supabase SQL Editor before deploying the Worker.
 create extension if not exists pgcrypto;
+
+create table if not exists public.app_users (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  enabled boolean not null default true,
+  created_at timestamptz not null default now()
+);
+alter table public.app_users add column if not exists enabled boolean not null default true;
+alter table public.app_users drop column if exists role;
 
 create table if not exists public.books (
   id uuid primary key default gen_random_uuid(),
@@ -6,7 +15,7 @@ create table if not exists public.books (
   title text not null,
   source_domain text not null,
   source_index_url text not null,
-  last_read_external_id text not null,
+  last_read_external_id text not null default '',
   last_read_number integer,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -32,11 +41,38 @@ create table if not exists public.crawl_jobs (
   book_id uuid not null references public.books(id) on delete cascade,
   requested_by uuid references auth.users(id) on delete set null,
   status text not null default 'queued' check (status in ('queued', 'running', 'done', 'failed')),
-  source text not null check (source in ('manual', 'schedule')),
+  source text not null default 'manual' check (source in ('manual', 'schedule')),
+  kind text not null default 'prefetch' check (kind in ('import', 'prefetch')),
+  start_url text,
+  max_chapters integer not null default 3 check (max_chapters between 1 and 3),
+  attempts integer not null default 0,
+  next_run_at timestamptz not null default now(),
+  locked_at timestamptz,
   created_at timestamptz not null default now(),
   finished_at timestamptz,
   error_message text
 );
+alter table public.crawl_jobs add column if not exists kind text not null default 'prefetch' check (kind in ('import', 'prefetch'));
+alter table public.crawl_jobs add column if not exists start_url text;
+alter table public.crawl_jobs add column if not exists max_chapters integer not null default 3 check (max_chapters between 1 and 3);
+alter table public.crawl_jobs add column if not exists attempts integer not null default 0;
+alter table public.crawl_jobs add column if not exists next_run_at timestamptz not null default now();
+alter table public.crawl_jobs add column if not exists locked_at timestamptz;
+create unique index if not exists one_active_crawl_job_per_book on public.crawl_jobs (book_id) where status in ('queued', 'running');
+
+create table if not exists public.translation_jobs (
+  id uuid primary key default gen_random_uuid(),
+  chapter_id uuid not null references public.chapters(id) on delete cascade,
+  status text not null default 'queued' check (status in ('queued', 'running', 'done', 'failed')),
+  attempts integer not null default 0,
+  next_run_at timestamptz not null default now(),
+  locked_at timestamptz,
+  error_message text,
+  created_at timestamptz not null default now(),
+  finished_at timestamptz
+);
+alter table public.translation_jobs add column if not exists locked_at timestamptz;
+create unique index if not exists one_active_translation_job_per_chapter on public.translation_jobs (chapter_id) where status in ('queued', 'running');
 
 create table if not exists public.app_settings (
   owner_id uuid primary key references auth.users(id) on delete cascade,
@@ -44,18 +80,110 @@ create table if not exists public.app_settings (
   updated_at timestamptz not null default now()
 );
 
+create table if not exists public.provider_models (
+  id text primary key,
+  refreshed_at timestamptz not null default now()
+);
+
+-- Immutable safety ledger: a Worker must reserve budget before it can call AI.
+-- The hard limits here are deliberately conservative for a single personal reader.
+create table if not exists public.ai_daily_usage (
+  owner_id uuid not null references auth.users(id) on delete cascade,
+  usage_date date not null default current_date,
+  request_count integer not null default 0 check (request_count >= 0),
+  input_chars integer not null default 0 check (input_chars >= 0),
+  created_at timestamptz not null default now(),
+  primary key (owner_id, usage_date)
+);
+
 alter table public.books enable row level security;
 alter table public.chapters enable row level security;
 alter table public.crawl_jobs enable row level security;
+alter table public.translation_jobs enable row level security;
 alter table public.app_settings enable row level security;
+alter table public.app_users enable row level security;
+alter table public.provider_models enable row level security;
+alter table public.ai_daily_usage enable row level security;
 
-create policy "Owners read their books" on public.books for select using (auth.uid() = owner_id);
-create policy "Owners read their chapters" on public.chapters for select using (
-  exists (select 1 from public.books where books.id = chapters.book_id and books.owner_id = auth.uid())
-);
-create policy "Owners read their jobs" on public.crawl_jobs for select using (
-  exists (select 1 from public.books where books.id = crawl_jobs.book_id and books.owner_id = auth.uid())
-);
-create policy "Owners read their settings" on public.app_settings for select using (auth.uid() = owner_id);
+drop policy if exists "Owners read their books" on public.books;
+drop policy if exists "Users manage their books" on public.books;
+create policy "Users manage their books" on public.books for all using (auth.uid() = owner_id) with check (auth.uid() = owner_id);
+drop policy if exists "Owners read their chapters" on public.chapters;
+create policy "Users read their chapters" on public.chapters for select using (exists (select 1 from public.books where books.id = chapters.book_id and books.owner_id = auth.uid()));
+drop policy if exists "Owners read their jobs" on public.crawl_jobs;
+drop policy if exists "Users create and read their crawl jobs" on public.crawl_jobs;
+drop policy if exists "Users queue their crawl jobs" on public.crawl_jobs;
+create policy "Users create and read their crawl jobs" on public.crawl_jobs for select using (exists (select 1 from public.books where books.id = crawl_jobs.book_id and books.owner_id = auth.uid()));
+create policy "Users queue their crawl jobs" on public.crawl_jobs for insert with check (requested_by = auth.uid() and exists (select 1 from public.books where books.id = crawl_jobs.book_id and books.owner_id = auth.uid()));
+drop policy if exists "Owners read their translation jobs" on public.translation_jobs;
+drop policy if exists "Users read their translation jobs" on public.translation_jobs;
+drop policy if exists "Users queue their translation jobs" on public.translation_jobs;
+create policy "Users read their translation jobs" on public.translation_jobs for select using (exists (select 1 from public.chapters join public.books on books.id = chapters.book_id where chapters.id = translation_jobs.chapter_id and books.owner_id = auth.uid()));
+create policy "Users queue their translation jobs" on public.translation_jobs for insert with check (exists (select 1 from public.chapters join public.books on books.id = chapters.book_id where chapters.id = translation_jobs.chapter_id and books.owner_id = auth.uid()));
+drop policy if exists "Owners read their settings" on public.app_settings;
+create policy "Users manage their settings" on public.app_settings for all using (auth.uid() = owner_id) with check (auth.uid() = owner_id);
+drop policy if exists "Users read their own role" on public.app_users;
+drop policy if exists "Users read their own access" on public.app_users;
+create policy "Users read their own access" on public.app_users for select using (auth.uid() = user_id and enabled = true);
+drop policy if exists "Enabled users read cached models" on public.provider_models;
+create policy "Enabled users read cached models" on public.provider_models for select using (exists (select 1 from public.app_users where app_users.user_id = auth.uid() and app_users.enabled));
+drop policy if exists "Users read their AI usage" on public.ai_daily_usage;
+create policy "Users read their AI usage" on public.ai_daily_usage for select using (auth.uid() = owner_id);
 
--- Writes are performed by server routes using the service-role key after an allow-list check.
+create or replace function public.claim_crawl_job()
+returns setof public.crawl_jobs language plpgsql security definer set search_path = public as $$
+declare claimed public.crawl_jobs;
+begin
+  update public.crawl_jobs set status = 'queued', locked_at = null
+  where status = 'running' and locked_at < now() - interval '20 minutes';
+  select * into claimed from public.crawl_jobs
+  where status = 'queued' and next_run_at <= now()
+  order by created_at for update skip locked limit 1;
+  if found then
+    update public.crawl_jobs set status = 'running', locked_at = now(), attempts = attempts + 1 where id = claimed.id returning * into claimed;
+    return next claimed;
+  end if;
+end;
+$$;
+
+create or replace function public.claim_translation_job()
+returns setof public.translation_jobs language plpgsql security definer set search_path = public as $$
+declare claimed public.translation_jobs;
+begin
+  update public.translation_jobs set status = 'queued', locked_at = null
+  where status = 'running' and locked_at < now() - interval '20 minutes';
+  select * into claimed from public.translation_jobs
+  where status = 'queued' and next_run_at <= now()
+  order by created_at for update skip locked limit 1;
+  if found then
+    update public.translation_jobs set status = 'running', locked_at = now(), attempts = attempts + 1 where id = claimed.id returning * into claimed;
+    return next claimed;
+  end if;
+end;
+$$;
+
+drop function if exists public.reserve_ai_budget(uuid, integer);
+create or replace function public.reserve_ai_budget(p_owner_id uuid, p_input_chars integer, p_request_limit integer, p_char_limit integer, p_chapter_limit integer)
+returns boolean language plpgsql security definer set search_path = public as $$
+declare reserved boolean := false;
+begin
+  -- Absolute ceilings remain even if a Worker variable is set incorrectly.
+  if p_input_chars < 1 or p_input_chars > least(greatest(p_chapter_limit, 1), 100000) then return false; end if;
+  if p_request_limit < 1 or p_request_limit > 500 or p_char_limit < p_input_chars or p_char_limit > 5000000 then return false; end if;
+  insert into public.ai_daily_usage as usage (owner_id, usage_date, request_count, input_chars)
+  values (p_owner_id, current_date, 1, p_input_chars)
+  on conflict (owner_id, usage_date) do update
+    set request_count = usage.request_count + 1,
+        input_chars = usage.input_chars + p_input_chars
+    where usage.request_count < p_request_limit and usage.input_chars + p_input_chars <= p_char_limit
+  returning true into reserved;
+  return coalesce(reserved, false);
+end;
+$$;
+
+revoke all on function public.claim_crawl_job() from public, anon, authenticated;
+revoke all on function public.claim_translation_job() from public, anon, authenticated;
+revoke all on function public.reserve_ai_budget(uuid, integer, integer, integer, integer) from public, anon, authenticated;
+grant execute on function public.claim_crawl_job() to service_role;
+grant execute on function public.claim_translation_job() to service_role;
+grant execute on function public.reserve_ai_budget(uuid, integer, integer, integer, integer) to service_role;

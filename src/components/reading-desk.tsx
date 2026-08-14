@@ -3,10 +3,10 @@
 import { ArrowClockwise, ArrowRight, BookOpenText, GearSix, List, Plus, Sparkle, X } from "@phosphor-icons/react";
 import { createClient, type Session, type SupabaseClient } from "@supabase/supabase-js";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type Book = { id: string; title: string; last_read_number: number | null };
-type Chapter = { id: string; chapter_number: number | null; title: string; source_text: string | null; translated_text: string | null; translation_status: "queued" | "translating" | "ready" | "failed" };
+type Chapter = { id: string; external_id: string; chapter_number: number | null; title: string; source_text: string | null; translated_text: string | null; translation_status: "queued" | "translating" | "ready" | "failed" };
 
 export function ReadingDesk() {
   const supabase = useMemo<SupabaseClient | null>(() => {
@@ -25,6 +25,7 @@ export function ReadingDesk() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [fontSize, setFontSize] = useState<"Nhỏ" | "Vừa" | "Lớn">("Vừa");
+  const prefetchAttempted = useRef<string | null>(null);
 
   useEffect(() => {
     if (!supabase) return;
@@ -59,7 +60,7 @@ export function ReadingDesk() {
 
   async function loadChapters(targetBookId: string) {
     if (!supabase) return;
-    const { data, error } = await supabase.from("chapters").select("id,chapter_number,title,source_text,translated_text,translation_status").eq("book_id", targetBookId).order("chapter_number", { ascending: true, nullsFirst: true });
+    const { data, error } = await supabase.from("chapters").select("id,external_id,chapter_number,title,source_text,translated_text,translation_status").eq("book_id", targetBookId).order("chapter_number", { ascending: true, nullsFirst: true });
     if (error) return setNotice(error.message);
     const nextChapters = (data ?? []) as Chapter[];
     setChapters(nextChapters);
@@ -77,20 +78,36 @@ export function ReadingDesk() {
   async function importBook() {
     setBusy(true); setNotice(null);
     const response = await fetch("/api/books/import", { method: "POST", headers: authHeaders(), body: JSON.stringify({ chapterUrl: url }) });
-    const payload = await response.json() as { bookId?: string; imported?: number; error?: string };
+    const payload = await response.json() as { bookId?: string; message?: string; error?: string };
     setBusy(false); if (!response.ok) return setNotice(payload.error ?? "Không thể thêm truyện.");
-    await loadBooks(); setBookId(payload.bookId ?? null); setShowImport(false); setNotice(`Đã lấy ${payload.imported} chương từ mốc của bạn.`);
+    await loadBooks(); setBookId(payload.bookId ?? null); setShowImport(false); setNotice(payload.message ?? "Đã xếp hàng lấy chương.");
   }
   async function crawlMore() {
     if (!bookId) return; setBusy(true); setNotice(null);
-    const response = await fetch(`/api/books/${bookId}/crawl`, { method: "POST", headers: authHeaders() }); const payload = await response.json() as { added?: number; error?: string };
-    setBusy(false); if (!response.ok) return setNotice(payload.error ?? "Không thể crawl."); await loadChapters(bookId); setNotice(payload.added ? `Đã thêm ${payload.added} chương mới.` : "Chưa có chương mới.");
+    const response = await fetch(`/api/books/${bookId}/crawl`, { method: "POST", headers: authHeaders() }); const payload = await response.json() as { message?: string; error?: string };
+    setBusy(false); if (!response.ok) return setNotice(payload.error ?? "Không thể crawl."); setNotice(payload.message ?? "Đã xếp hàng lấy chương.");
   }
   async function translateCurrent() {
     if (!chapterId) return; setBusy(true); setNotice(null);
-    const response = await fetch(`/api/chapters/${chapterId}/translate`, { method: "POST", headers: authHeaders() }); const payload = await response.json() as { error?: string };
-    setBusy(false); if (!response.ok) return setNotice(payload.error ?? "Không thể dịch chương."); if (bookId) await loadChapters(bookId); setNotice("Đã dịch xong chương này.");
+    const response = await fetch(`/api/chapters/${chapterId}/translate`, { method: "POST", headers: authHeaders() }); const payload = await response.json() as { message?: string; error?: string };
+    setBusy(false); if (!response.ok) return setNotice(payload.error ?? "Không thể dịch chương."); setNotice(payload.message ?? "Đã xếp hàng dịch chương này.");
   }
+
+  useEffect(() => {
+    if (!supabase || !session || !bookId || !chapterId || !chapters.length) return;
+    const currentIndex = chapters.findIndex((chapter) => chapter.id === chapterId);
+    const currentChapter = chapters[currentIndex];
+    if (!currentChapter) return;
+    void supabase.from("books").update({ last_read_external_id: currentChapter.external_id, last_read_number: currentChapter.chapter_number, updated_at: new Date().toISOString() }).eq("id", bookId);
+    if (currentIndex < chapters.length - 2 || prefetchAttempted.current === `${bookId}:${chapters.length}`) return;
+    prefetchAttempted.current = `${bookId}:${chapters.length}`;
+    void fetch(`/api/books/${bookId}/crawl`, { method: "POST", headers: authHeaders() })
+      .then((response) => response.json().then((payload: { message?: string }) => ({ response, payload })))
+      .then(({ response, payload }) => { if (response.ok && payload.message) setNotice(payload.message); })
+      .catch(() => undefined);
+  // authHeaders is intentionally recreated; session token is the dependency that matters.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookId, chapterId, chapters, session, supabase]);
 
   const current = chapters.find((chapter) => chapter.id === chapterId) ?? chapters[0];
   const currentBook = books.find((book) => book.id === bookId);
@@ -102,6 +119,6 @@ export function ReadingDesk() {
 }
 
 function Login({ email, setEmail, onSubmit, busy, notice }: { email: string; setEmail: (value: string) => void; onSubmit: (password: string) => void; busy: boolean; notice: string | null }) { const [password, setPassword] = useState(""); return <section className="mx-auto grid min-h-[calc(100dvh-68px)] max-w-xl place-items-center px-5"><div className="w-full rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-7"><span className="grid size-11 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><Sparkle size={22} weight="fill" /></span><h1 className="mt-6 text-3xl font-semibold">Mở thư khố của bạn</h1><p className="mt-3 text-sm leading-6 text-[var(--muted)]">Đăng nhập bằng email và mật khẩu đã được cấp để mở thư khố riêng tư.</p><label className="mt-6 block text-sm font-medium">Email</label><input value={email} onChange={(event) => setEmail(event.target.value)} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 outline-none focus:border-[var(--jade)]" placeholder="you@example.com" type="email" autoComplete="email" /><label className="mt-4 block text-sm font-medium">Mật khẩu</label><input value={password} onChange={(event) => setPassword(event.target.value)} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 outline-none focus:border-[var(--jade)]" type="password" autoComplete="current-password" /><button onClick={() => onSubmit(password)} disabled={!email || !password || busy} className="mt-5 w-full rounded-xl bg-[var(--jade)] px-4 py-3 text-sm font-semibold text-white disabled:opacity-50">{busy ? "Đang đăng nhập..." : "Đăng nhập"}</button><Link href="/signup" className="mt-4 block text-center text-sm font-medium text-[var(--jade)] hover:underline">Chưa có tài khoản? Tạo tài khoản</Link>{notice && <p className="mt-4 text-sm text-[var(--jade)]">{notice}</p>}</div></section>; }
-function Empty({ onImport }: { onImport: () => void }) { return <div className="mt-24 text-center"><BookOpenText size={38} className="mx-auto text-[var(--jade)]" /><h1 className="mt-5 text-3xl font-semibold">Bắt đầu từ chương bạn đang đọc</h1><p className="mx-auto mt-3 max-w-md text-sm leading-6 text-[var(--muted)]">Dán URL chương cuối cùng. App sẽ lấy chương đó và bốn chương tiếp theo.</p><button onClick={onImport} className="mt-6 rounded-xl bg-[var(--jade)] px-4 py-3 text-sm font-semibold text-white">Thêm truyện</button></div>; }
-function ImportDialog({ url, setUrl, busy, notice, close, submit }: { url: string; setUrl: (value: string) => void; busy: boolean; notice: string | null; close: () => void; submit: () => void }) { return <div className="fixed inset-0 z-20 grid place-items-center bg-[#102020]/45 p-5 backdrop-blur-sm"><div className="w-full max-w-[520px] rounded-2xl bg-[var(--panel)] p-6 shadow-2xl"><div className="flex justify-between gap-5"><div><h2 className="text-xl font-semibold">Theo dõi từ chương đang đọc</h2><p className="mt-2 text-sm leading-6 text-[var(--muted)]">App sẽ lấy chapter này và 4 chapter phía sau.</p></div><button onClick={close} className="text-[var(--muted)]"><X size={20} /></button></div><input value={url} onChange={(event) => setUrl(event.target.value)} className="mt-6 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 text-sm outline-none focus:border-[var(--jade)]" /><div className="mt-6 flex justify-end gap-3"><button onClick={close} className="px-4 py-2 text-sm text-[var(--muted)]">Hủy</button><button onClick={submit} disabled={busy || !url} className="rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? "Đang lấy chương..." : "Thêm truyện"}</button></div>{notice && <p className="mt-4 text-sm text-[var(--jade)]">{notice}</p>}</div></div>; }
+function Empty({ onImport }: { onImport: () => void }) { return <div className="mt-24 text-center"><BookOpenText size={38} className="mx-auto text-[var(--jade)]" /><h1 className="mt-5 text-3xl font-semibold">Bắt đầu từ chương bạn đang đọc</h1><p className="mx-auto mt-3 max-w-md text-sm leading-6 text-[var(--muted)]">Dán URL chương cuối cùng. Worker sẽ lấy chương đó và tối đa hai chương tiếp theo.</p><button onClick={onImport} className="mt-6 rounded-xl bg-[var(--jade)] px-4 py-3 text-sm font-semibold text-white">Thêm truyện</button></div>; }
+function ImportDialog({ url, setUrl, busy, notice, close, submit }: { url: string; setUrl: (value: string) => void; busy: boolean; notice: string | null; close: () => void; submit: () => void }) { return <div className="fixed inset-0 z-20 grid place-items-center bg-[#102020]/45 p-5 backdrop-blur-sm"><div className="w-full max-w-[520px] rounded-2xl bg-[var(--panel)] p-6 shadow-2xl"><div className="flex justify-between gap-5"><div><h2 className="text-xl font-semibold">Theo dõi từ chương đang đọc</h2><p className="mt-2 text-sm leading-6 text-[var(--muted)]">Worker lấy tối đa 3 chương và tự dịch khi bạn đã chọn model.</p></div><button onClick={close} className="text-[var(--muted)]"><X size={20} /></button></div><input value={url} onChange={(event) => setUrl(event.target.value)} className="mt-6 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 text-sm outline-none focus:border-[var(--jade)]" /><div className="mt-6 flex justify-end gap-3"><button onClick={close} className="px-4 py-2 text-sm text-[var(--muted)]">Hủy</button><button onClick={submit} disabled={busy || !url} className="rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{busy ? "Đang xếp hàng..." : "Thêm truyện"}</button></div>{notice && <p className="mt-4 text-sm text-[var(--jade)]">{notice}</p>}</div></div>; }
 function cleanTitle(title: string) { return title.replace(/^第\s*\d+\s*章\s*/, ""); }

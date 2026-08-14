@@ -1,0 +1,6 @@
+name = "tang-thu-cac-jobs"
+main = "src/index.ts"
+compatibility_date = "2026-08-14"
+
+[triggers]
+crons = ["*/5 * * * *"]
