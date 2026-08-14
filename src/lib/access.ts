@@ -18,7 +18,7 @@ export async function requireAllowedUser(request: NextRequest): Promise<AppUser>
 
   const allowedId = process.env.ALLOWED_USER_ID;
   const allowedEmail = process.env.ALLOWED_EMAIL?.toLowerCase();
-  const allowed = (allowedId && data.user.id === allowedId) || (allowedEmail && data.user.email?.toLowerCase() === allowedEmail);
+  const allowed = data.user.app_metadata.reader_access === true || (allowedId && data.user.id === allowedId) || (allowedEmail && data.user.email?.toLowerCase() === allowedEmail);
   if (!allowed) throw new Error("Tài khoản này không có quyền sử dụng ứng dụng.");
   return { id: data.user.id, email: data.user.email };
 }

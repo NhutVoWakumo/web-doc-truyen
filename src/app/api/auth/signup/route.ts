@@ -37,9 +37,10 @@ export async function POST(request: NextRequest) {
     if (existingUser && normalizedEmail !== allowedEmail) {
       return NextResponse.json({ error: "Email này đã có tài khoản." }, { status: 409 });
     }
+    const accountData = { password, email_confirm: true, app_metadata: { reader_access: true } };
     const { error } = existingUser
-      ? await database.auth.admin.updateUserById(existingUser.id, { password, email_confirm: true })
-      : await database.auth.admin.createUser({ email: normalizedEmail, password, email_confirm: true });
+      ? await database.auth.admin.updateUserById(existingUser.id, accountData)
+      : await database.auth.admin.createUser({ email: normalizedEmail, ...accountData });
     if (error) {
       return NextResponse.json({ error: error.message }, { status: 400 });
     }
