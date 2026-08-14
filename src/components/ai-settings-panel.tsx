@@ -1,6 +1,6 @@
 "use client";
 
-import { CheckCircle, CaretLeft, CircleNotch, Key, Sparkle, WarningCircle } from "@phosphor-icons/react";
+import { CheckCircle, CaretLeft, CircleNotch, GoogleLogo, Key, Sparkle, WarningCircle } from "@phosphor-icons/react";
 import { createClient, type Session, type SupabaseClient } from "@supabase/supabase-js";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
@@ -64,6 +64,16 @@ export function AISettingsPanel() {
     setLoading(false);
   }
 
+  async function signInWithGoogle() {
+    if (!supabase) return;
+    setLoading(true);
+    const { error } = await supabase.auth.signInWithOAuth({ provider: "google", options: { redirectTo: `${window.location.origin}/settings` } });
+    if (error) {
+      setNotice(error.message);
+      setLoading(false);
+    }
+  }
+
   async function saveModel() {
     if (!session || !model) return;
     setLoading(true);
@@ -82,6 +92,11 @@ export function AISettingsPanel() {
     } finally {
       setLoading(false);
     }
+  }
+
+  if (!supabase) return <ConfigHint />;
+  if (!session) {
+    return <main className="min-h-[100dvh] bg-[var(--paper)] px-5 py-8 md:px-10 md:py-12"><div className="mx-auto max-w-2xl"><Link href="/" className="inline-flex items-center gap-2 text-sm font-medium text-[var(--muted)] transition hover:text-[var(--jade)]"><CaretLeft size={18} /> Về không gian đọc</Link><section className="mt-10 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6"><div className="flex items-center gap-3"><span className="grid size-10 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><Key size={20} /></span><div><h2 className="font-semibold">Đăng nhập để mở Settings</h2><p className="mt-1 text-sm text-[var(--muted)]">Chỉ Google account được allow-list mới có thể lưu model.</p></div></div><button onClick={signInWithGoogle} disabled={loading} className="mt-7 inline-flex items-center gap-2 rounded-xl border border-[var(--line)] bg-white px-4 py-2.5 text-sm font-semibold text-[var(--ink)] shadow-sm transition hover:bg-[var(--paper)] disabled:opacity-50"><GoogleLogo size={18} weight="bold" /> {loading ? "Đang chuyển đến Google..." : "Tiếp tục với Google"}</button>{notice && <p className="mt-5 text-sm text-[var(--jade)]">{notice}</p>}</section></div></main>;
   }
 
   return (
