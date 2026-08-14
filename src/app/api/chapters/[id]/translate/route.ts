@@ -3,7 +3,7 @@ import { serviceDatabase } from "@/lib/database";
 import { translateChapter } from "@/lib/translator";
 import { NextRequest, NextResponse } from "next/server";
 
-export async function POST(request: NextRequest, context: RouteContext<"/api/chapters/[id]/translate">) {
+export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
   try {
     const user = await requireAllowedUser(request);
     const { id } = await context.params;
