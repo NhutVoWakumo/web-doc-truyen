@@ -10,19 +10,24 @@ export async function translateChapter(sourceTitle: string, sourceText: string, 
   const baseUrl = process.env.AI_BASE_URL ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1";
   if (!apiKey || !model) throw new Error("AI provider hoặc model chưa được cấu hình.");
 
-  const response = await fetch(`${baseUrl.replace(/\/$/, "")}/responses`, {
+  const response = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({
       model,
-      instructions: XIANXIA_INSTRUCTIONS,
-      input: `Tiêu đề chương:\n${sourceTitle}\n\nNội dung gốc:\n${sourceText}`,
+      temperature: 0.3,
+      messages: [
+        { role: "system", content: XIANXIA_INSTRUCTIONS },
+        { role: "user", content: `Tiêu đề chương:\n${sourceTitle}\n\nNội dung gốc:\n${sourceText}` },
+      ],
     }),
     cache: "no-store",
+    signal: AbortSignal.timeout(45_000),
   });
   if (!response.ok) throw new Error(`AI provider trả về HTTP ${response.status}.`);
-  const data = await response.json() as { output_text?: string };
-  const text = data.output_text?.trim();
+  const data = await response.json() as { choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }> };
+  const content = data.choices?.[0]?.message?.content;
+  const text = (typeof content === "string" ? content : content?.map((part) => part.text ?? "").join(""))?.trim();
   if (!text) throw new Error("AI provider không trả về bản dịch.");
   return { title: sourceTitle, text };
 }
