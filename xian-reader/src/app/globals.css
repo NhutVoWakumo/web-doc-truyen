@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+:root {
+  --ink: #202a2c;
+  --muted: #69777a;
+  --paper: #f5f6f2;
+  --panel: #ffffff;
+  --line: #dfe5df;
+  --jade: #146a61;
+  --jade-soft: #e2f0eb;
+  --night: #172325;
+}
+
+* { box-sizing: border-box; }
+
+html { background: var(--paper); }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+button, input { font: inherit; }
+
+::selection { background: #a9d6ca; color: #102928; }
+
+.reader-copy {
+  font-family: Georgia, "Times New Roman", serif;
+  text-wrap: pretty;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #e9efeb;
+    --muted: #aab8b5;
+    --paper: #142023;
+    --panel: #1b2a2d;
+    --line: #33474a;
+    --jade: #74c8b5;
+    --jade-soft: #193c39;
+    --night: #0e1719;
+  }
+}

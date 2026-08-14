@@ -1,0 +1,29 @@
+type Translation = { title: string; text: string };
+
+const XIANXIA_INSTRUCTIONS = `Bạn là dịch giả tiểu thuyết huyền huyễn, tu tiên Trung Quốc sang tiếng Việt.
+Giữ nguyên diễn biến, không lược bỏ, không thêm chi tiết. Dịch tự nhiên như truyện Việt hiện đại.
+Giữ nhất quán tên riêng, tông môn, pháp bảo và cảnh giới. Dùng thuật ngữ quen thuộc như Luyện Khí, Trúc Cơ, Kim Đan, Nguyên Anh khi ngữ cảnh phù hợp.
+Giữ đoạn thoại, nhịp hành động và dấu câu. Chỉ trả về bản dịch, không bình luận hay giải thích.`;
+
+export async function translateChapter(sourceTitle: string, sourceText: string): Promise<Translation> {
+  const apiKey = process.env.AI_API_KEY;
+  const baseUrl = process.env.AI_BASE_URL ?? "https://api.openai.com/v1";
+  const model = process.env.AI_MODEL;
+  if (!apiKey || !model) throw new Error("AI provider chưa được cấu hình trên server.");
+
+  const response = await fetch(`${baseUrl.replace(/\/$/, "")}/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model,
+      instructions: XIANXIA_INSTRUCTIONS,
+      input: `Tiêu đề chương:\n${sourceTitle}\n\nNội dung gốc:\n${sourceText}`,
+    }),
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error(`AI provider trả về HTTP ${response.status}.`);
+  const data = await response.json() as { output_text?: string };
+  const text = data.output_text?.trim();
+  if (!text) throw new Error("AI provider không trả về bản dịch.");
+  return { title: sourceTitle, text };
+}
