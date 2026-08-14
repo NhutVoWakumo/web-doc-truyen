@@ -23,7 +23,7 @@ export function SignupForm() {
       });
       const payload = await response.json() as { error?: string };
       if (!response.ok) throw new Error(payload.error ?? "Không thể tạo tài khoản.");
-      setNotice("Đã tạo tài khoản. Bạn có thể đăng nhập ngay.");
+      setNotice("Đã sẵn sàng tài khoản. Bạn có thể đăng nhập ngay.");
       setPassword("");
       setSecretCode("");
     } catch (error) {
@@ -40,7 +40,7 @@ export function SignupForm() {
         <section className="mt-10 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-7">
           <span className="grid size-11 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><BookOpenText size={22} weight="duotone" /></span>
           <h1 className="mt-6 text-3xl font-semibold">Tạo tài khoản đọc</h1>
-          <p className="mt-3 text-sm leading-6 text-[var(--muted)]">Chỉ email đã allow-list và người có secret code mới có thể tạo account.</p>
+          <p className="mt-3 text-sm leading-6 text-[var(--muted)]">Secret code tạo account mới. Với email owner hiện tại, nó cũng có thể đặt lại mật khẩu.</p>
           <form className="mt-7" onSubmit={createAccount}>
             <label className="block text-sm font-medium">Email</label>
             <input required value={email} onChange={(event) => setEmail(event.target.value)} type="email" autoComplete="email" className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 outline-none focus:border-[var(--jade)]" placeholder="you@example.com" />

@@ -20,29 +20,30 @@ export async function POST(request: NextRequest) {
     if (!normalizedEmail || !password || !secretCode) {
       return NextResponse.json({ error: "Điền đủ email, mật khẩu và secret code." }, { status: 400 });
     }
-    if (!expectedSecret || !allowedEmail) {
+    if (!expectedSecret) {
       return NextResponse.json({ error: "Chưa cấu hình quyền tạo tài khoản." }, { status: 503 });
     }
     if (!matchesSecret(secretCode, expectedSecret)) {
       return NextResponse.json({ error: "Secret code không hợp lệ." }, { status: 403 });
     }
-    if (normalizedEmail !== allowedEmail) {
-      return NextResponse.json({ error: "Email này không được phép tạo tài khoản." }, { status: 403 });
-    }
     if (password.length < 10) {
       return NextResponse.json({ error: "Mật khẩu cần ít nhất 10 ký tự." }, { status: 400 });
     }
 
-    const { error } = await serviceDatabase().auth.admin.createUser({
-      email: normalizedEmail,
-      password,
-      email_confirm: true,
-    });
-    if (error) {
-      const status = /already been registered/i.test(error.message) ? 409 : 400;
-      return NextResponse.json({ error: status === 409 ? "Email này đã có tài khoản." : error.message }, { status });
+    const database = serviceDatabase();
+    const { data: users, error: listError } = await database.auth.admin.listUsers({ page: 1, perPage: 1000 });
+    if (listError) throw listError;
+    const existingUser = users.users.find((user) => user.email?.toLowerCase() === normalizedEmail);
+    if (existingUser && normalizedEmail !== allowedEmail) {
+      return NextResponse.json({ error: "Email này đã có tài khoản." }, { status: 409 });
     }
-    return NextResponse.json({ ok: true });
+    const { error } = existingUser
+      ? await database.auth.admin.updateUserById(existingUser.id, { password, email_confirm: true })
+      : await database.auth.admin.createUser({ email: normalizedEmail, password, email_confirm: true });
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 400 });
+    }
+    return NextResponse.json({ ok: true, updated: Boolean(existingUser) });
   } catch {
     return NextResponse.json({ error: "Không thể tạo tài khoản." }, { status: 400 });
   }
