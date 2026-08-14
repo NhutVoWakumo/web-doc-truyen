@@ -20,8 +20,8 @@ npm run dev
 
 ## Bảo mật
 
-- `AI_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY` và `CRON_SECRET` chỉ đặt trong Vercel Environment Variables.
-- Không biến server secret thành `NEXT_PUBLIC_*`.
+- `AI_API_KEY`, `AI_BASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` và `CRON_SECRET` chỉ đặt trong Vercel Environment Variables.
+- Không biến server secret thành `NEXT_PUBLIC_*`. Model được chọn trong Settings sau khi app gọi `/models` của provider từ server.
 - Route import yêu cầu Supabase access token và allow-list người dùng.
 - Route dịch chỉ nhận `chapterId`; model, provider URL và API key đều cố định ở server.
 - Route cron yêu cầu `Authorization: Bearer <CRON_SECRET>`.

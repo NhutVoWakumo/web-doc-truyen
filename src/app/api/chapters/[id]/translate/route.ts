@@ -1,4 +1,5 @@
 import { requireAllowedUser } from "@/lib/access";
+import { listAvailableModels } from "@/lib/ai-settings";
 import { serviceDatabase } from "@/lib/database";
 import { translateChapter } from "@/lib/translator";
 import { NextRequest, NextResponse } from "next/server";
@@ -17,7 +18,13 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     if (error || !chapter) return NextResponse.json({ error: "Không tìm thấy chương." }, { status: 404 });
     if (!chapter.source_text) return NextResponse.json({ error: "Chương chưa có nội dung nguồn." }, { status: 400 });
 
-    const translation = await translateChapter(chapter.title, chapter.source_text);
+    const { data: settings, error: settingsError } = await db.from("app_settings").select("ai_model").eq("owner_id", user.id).maybeSingle();
+    if (settingsError) throw settingsError;
+    if (!settings?.ai_model) return NextResponse.json({ error: "Hãy chọn model trong Settings trước." }, { status: 400 });
+    const availableModels = await listAvailableModels();
+    if (!availableModels.includes(settings.ai_model)) return NextResponse.json({ error: "Model đã chọn không còn có tại provider. Hãy chọn lại trong Settings." }, { status: 400 });
+
+    const translation = await translateChapter(chapter.title, chapter.source_text, settings.ai_model);
     const { error: updateError } = await db.from("chapters").update({
       translated_text: translation.text,
       translation_status: "ready",

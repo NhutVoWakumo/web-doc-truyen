@@ -59,7 +59,7 @@ export function ReadingDesk() {
         </nav>
         <div className="flex items-center gap-2">
           <button aria-label="Tìm truyện" className="grid size-9 place-items-center rounded-lg text-[var(--muted)] transition hover:bg-[var(--jade-soft)] hover:text-[var(--jade)]"><MagnifyingGlass size={20} /></button>
-          <button aria-label="Cài đặt" className="grid size-9 place-items-center rounded-lg text-[var(--muted)] transition hover:bg-[var(--jade-soft)] hover:text-[var(--jade)]"><GearSix size={20} /></button>
+          <a aria-label="Cài đặt" href="/settings" className="grid size-9 place-items-center rounded-lg text-[var(--muted)] transition hover:bg-[var(--jade-soft)] hover:text-[var(--jade)]"><GearSix size={20} /></a>
         </div>
       </header>
 

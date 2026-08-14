@@ -38,9 +38,16 @@ create table if not exists public.crawl_jobs (
   error_message text
 );
 
+create table if not exists public.app_settings (
+  owner_id uuid primary key references auth.users(id) on delete cascade,
+  ai_model text,
+  updated_at timestamptz not null default now()
+);
+
 alter table public.books enable row level security;
 alter table public.chapters enable row level security;
 alter table public.crawl_jobs enable row level security;
+alter table public.app_settings enable row level security;
 
 create policy "Owners read their books" on public.books for select using (auth.uid() = owner_id);
 create policy "Owners read their chapters" on public.chapters for select using (
@@ -49,5 +56,6 @@ create policy "Owners read their chapters" on public.chapters for select using (
 create policy "Owners read their jobs" on public.crawl_jobs for select using (
   exists (select 1 from public.books where books.id = crawl_jobs.book_id and books.owner_id = auth.uid())
 );
+create policy "Owners read their settings" on public.app_settings for select using (auth.uid() = owner_id);
 
 -- Writes are performed by server routes using the service-role key after an allow-list check.
