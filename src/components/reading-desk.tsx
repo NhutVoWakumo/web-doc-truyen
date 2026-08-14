@@ -28,7 +28,16 @@ export function ReadingDesk() {
 
   useEffect(() => {
     if (!supabase) return;
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
+    void (async () => {
+      const { data } = await supabase.auth.getSession();
+      if (!data.session) return setSession(null);
+      const { data: user, error } = await supabase.auth.getUser(data.session.access_token);
+      if (error || !user.user) {
+        await supabase.auth.signOut();
+        return setSession(null);
+      }
+      setSession(data.session);
+    })();
     const { data: listener } = supabase.auth.onAuthStateChange((_, next) => setSession(next));
     return () => listener.subscription.unsubscribe();
   }, [supabase]);
