@@ -6,8 +6,8 @@ Giữ nhất quán tên riêng, tông môn, pháp bảo và cảnh giới. Dùng
 Giữ đoạn thoại, nhịp hành động và dấu câu. Chỉ trả về bản dịch, không bình luận hay giải thích.`;
 
 export async function translateChapter(sourceTitle: string, sourceText: string, model: string): Promise<Translation> {
-  const apiKey = process.env.AI_API_KEY;
-  const baseUrl = process.env.AI_BASE_URL ?? "https://api.openai.com/v1";
+  const apiKey = process.env.AI_API_KEY ?? process.env.OPENAI_API_KEY;
+  const baseUrl = process.env.AI_BASE_URL ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1";
   if (!apiKey || !model) throw new Error("AI provider hoặc model chưa được cấu hình.");
 
   const response = await fetch(`${baseUrl.replace(/\/$/, "")}/responses`, {

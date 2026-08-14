@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 const ALLOWED_HOSTS = new Set(["m.xsw.tw", "www.xsw.tw"]);
 
 export type CrawledChapter = {
+  novelTitle: string;
   externalId: string;
   number: number | null;
   title: string;
@@ -40,6 +41,7 @@ export async function crawlChapter(rawUrl: string): Promise<CrawledChapter> {
   $("script, style, noscript, iframe, nav, footer, header").remove();
 
   const headings = $("h1, h2, h3").map((_, element) => clean($(element).text())).get();
+  const novelTitle = headings.find((heading) => !/第\s*\d+\s*章/.test(heading)) || "Truyện chưa có tên";
   const title = headings.find((heading) => /第\s*\d+\s*章/.test(heading)) || clean($("title").text()).split("-")[0] || "Chương chưa có tiêu đề";
   const text = extractChapterText($);
   if (text.length < 80) throw new Error("Không tìm được nội dung chương đủ tin cậy từ trang nguồn.");
@@ -54,6 +56,7 @@ export async function crawlChapter(rawUrl: string): Promise<CrawledChapter> {
   const number = Number(title.match(/第\s*(\d+)\s*章/)?.[1]) || null;
 
   return {
+    novelTitle,
     externalId,
     number,
     title,
@@ -62,6 +65,17 @@ export async function crawlChapter(rawUrl: string): Promise<CrawledChapter> {
     contentHash: createHash("sha256").update(text).digest("hex"),
     nextChapterUrl,
   };
+}
+
+export async function crawlFollowingChapters(startUrl: string | null, limit: number) {
+  const chapters: CrawledChapter[] = [];
+  let nextUrl = startUrl;
+  while (nextUrl && chapters.length < limit) {
+    const chapter = await crawlChapter(nextUrl);
+    chapters.push(chapter);
+    nextUrl = chapter.nextChapterUrl;
+  }
+  return chapters;
 }
 
 function extractChapterText($: cheerio.CheerioAPI) {

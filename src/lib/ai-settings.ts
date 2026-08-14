@@ -7,13 +7,13 @@ export type AISettings = {
 type ModelListResponse = { data?: Array<{ id?: string }> };
 
 export function getAIConfiguration(): Pick<AISettings, "configured" | "baseUrl"> {
-  const apiKey = process.env.AI_API_KEY;
-  const baseUrl = process.env.AI_BASE_URL?.replace(/\/$/, "");
+  const apiKey = process.env.AI_API_KEY ?? process.env.OPENAI_API_KEY;
+  const baseUrl = (process.env.AI_BASE_URL ?? process.env.OPENAI_BASE_URL)?.replace(/\/$/, "");
   return { configured: Boolean(apiKey && baseUrl), baseUrl: baseUrl ?? null };
 }
 
 export async function listAvailableModels(): Promise<string[]> {
-  const apiKey = process.env.AI_API_KEY;
+  const apiKey = process.env.AI_API_KEY ?? process.env.OPENAI_API_KEY;
   const { baseUrl, configured } = getAIConfiguration();
   if (!configured || !apiKey || !baseUrl) throw new Error("Hãy thêm AI_API_KEY và AI_BASE_URL trong Vercel trước.");
 
