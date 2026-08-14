@@ -16,6 +16,7 @@ export async function translateChapter(sourceTitle: string, sourceText: string, 
     body: JSON.stringify({
       model,
       temperature: 0.3,
+      max_completion_tokens: 3000,
       messages: [
         { role: "system", content: XIANXIA_INSTRUCTIONS },
         { role: "user", content: `Tiêu đề chương:\n${sourceTitle}\n\nNội dung gốc:\n${sourceText}` },
