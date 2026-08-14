@@ -8,6 +8,10 @@ create table if not exists public.app_users (
 );
 alter table public.app_users add column if not exists enabled boolean not null default true;
 alter table public.app_users drop column if exists role;
+-- Preserve existing accounts when migrating from the earlier allow-list design.
+insert into public.app_users (user_id, enabled)
+select id, true from auth.users
+on conflict (user_id) do nothing;
 
 create table if not exists public.books (
   id uuid primary key default gen_random_uuid(),
