@@ -21,7 +21,9 @@ export async function crawlAndStore(database: Database, bookId: string, options:
   }
   if (!startUrl) return { count: 0, reachedLatest: true };
 
-  const chapters = await crawlFollowingChapters(startUrl, options.limit ?? 3);
+  const chapters = new URL(startUrl).hostname.includes("piaotia.com")
+    ? await crawlPiaotiaChapters(startUrl, options.limit ?? 3)
+    : await crawlFollowingChapters(startUrl, options.limit ?? 3);
   if (!chapters.length) return { count: 0, reachedLatest: true };
   const { error: chapterError } = await database.from("chapters").upsert(
     chapters.map((chapter) => ({
@@ -52,12 +54,29 @@ function isLegacyXsw(sourceUrl: string) {
 
 async function piaotiaNextChapter(number: number | null) {
   if (!number) throw new Error("Không xác định được số chương cũ để chuyển sang Piaotia.");
+  return piaotiaChapterUrl(number + 1);
+}
+
+async function crawlPiaotiaChapters(startUrl: string, limit: number) {
+  const chapters = [];
+  let url: string | undefined = startUrl;
+  while (url && chapters.length < limit) {
+    const chapter = await crawlChapter(url);
+    chapters.push(chapter);
+    url = chapter.nextChapterUrl ?? await piaotiaChapterUrl((chapter.number ?? 0) + 1).catch(() => undefined);
+  }
+  return chapters;
+}
+
+async function piaotiaChapterUrl(number: number) {
   const indexUrl = "https://www.piaotia.com/html/15/15390/";
-  const response = await fetch(indexUrl, { headers: { accept: "text/html", "user-agent": "TangThuCac/1.0 personal reader" }, cache: "no-store" });
+  let response = await fetch(indexUrl, { headers: { accept: "text/html", "user-agent": "TangThuCac/1.0 personal reader" }, cache: "no-store" });
+  if (!response.ok) response = await fetch(`https://r.jina.ai/http://www.piaotia.com/html/15/15390/`, { headers: { accept: "text/plain" }, cache: "no-store" });
   if (!response.ok) throw new Error(`Piaotia trả về HTTP ${response.status}.`);
   const bytes = await response.arrayBuffer();
   const html = new TextDecoder("gb18030").decode(bytes);
-  const match = html.match(new RegExp(`href=["']([^"']+)["'][^>]*>\\s*第${number}章`));
-  if (!match?.[1]) throw new Error(`Không tìm thấy chương ${number} trên Piaotia.`);
-  return (await crawlChapter(new URL(match[1], indexUrl).toString())).nextChapterUrl ?? undefined;
+  const href = html.match(new RegExp(`href=["']([^"']+)["'][^>]*>\\s*第${number}章`))?.[1]
+    ?? html.match(new RegExp(`\\[第${number}章[^\\]]*\\]\\(([^)]+)\\)`))?.[1];
+  if (!href) throw new Error(`Không tìm thấy chương ${number} trên Piaotia.`);
+  return new URL(href, indexUrl).toString();
 }
