@@ -23,7 +23,9 @@ async function crawl(url: URL): Promise<CrawledChapter> {
 }
 
 async function fetchHtml(input: string, headers: Record<string, string> = {}) {
-  const response = await fetch(input, { headers: { accept: "text/html", "user-agent": "TangThuCac/1.0 personal reader", ...headers }, cache: "no-store" });
+  let response: Response;
+  try { response = await fetch(input, { headers: { accept: "text/html", "user-agent": "TangThuCac/1.0 personal reader", ...headers }, cache: "no-store" }); }
+  catch { return ""; }
   if (!response.ok) return "";
   const bytes = await response.arrayBuffer();
   try { return new TextDecoder("big5").decode(bytes); } catch { return new TextDecoder().decode(bytes); }
