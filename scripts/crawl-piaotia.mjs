@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 
+import { readFileSync } from "node:fs";
+
 const INDEX_URL = "https://r.jina.ai/http://www.piaotia.com/html/15/15390/";
 const firstChapter = Number(process.argv[2] ?? 3048);
 const count = Number(process.argv[3] ?? 3);
+const write = process.argv.includes("--write");
+const bookId = process.env.CRAWL_BOOK_ID;
 
 if (!Number.isInteger(firstChapter) || !Number.isInteger(count) || count < 1 || count > 20) {
   throw new Error("Cú pháp: node scripts/crawl-piaotia.mjs [chương đầu=3048] [số chương=3]");
@@ -17,9 +21,11 @@ for (let number = firstChapter; number < firstChapter + count; number += 1) {
   const sourceText = clean(markdown.split(/^Markdown Content:\s*$/m)[1] ?? markdown);
   if (sourceText.length < 80) throw new Error(`Chương ${number} không có nội dung đủ dài.`);
   results.push({ number, title, url, characters: sourceText.length, preview: sourceText.slice(0, 100) });
+  results.at(-1).sourceText = sourceText;
 }
 
-console.log(JSON.stringify({ ok: true, count: results.length, chapters: results }, null, 2));
+if (write) await writeToSupabase(results);
+console.log(JSON.stringify({ ok: true, wroteToDatabase: write, count: results.length, chapters: results.map(({ sourceText, ...chapter }) => chapter) }, null, 2));
 
 async function readText(url) {
   const response = await fetch(url, { headers: { accept: "text/plain", "user-agent": "TangThuCac/1.0 personal reader" } });
@@ -37,4 +43,44 @@ function chapterUrl(index, number) {
 
 function clean(value) {
   return value.replace(/\r/g, "").split(/\n{2,}/).map((part) => part.trim()).filter((part) => part && !/^!\[Image \d+: Image\]/.test(part)).join("\n\n");
+}
+
+async function writeToSupabase(chapters) {
+  const env = loadEnv();
+  const url = env.SUPABASE_URL ?? env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key || !bookId) throw new Error("Ghi DB cần SUPABASE_URL (hoặc NEXT_PUBLIC_SUPABASE_URL), SUPABASE_SERVICE_ROLE_KEY và CRAWL_BOOK_ID.");
+  const payload = await Promise.all(chapters.map(async (chapter) => ({
+    book_id: bookId,
+    external_id: new URL(chapter.url).pathname.match(/\/(\d+)\.html$/)?.[1],
+    chapter_number: chapter.number,
+    title: chapter.title.replace(/^.*?,\s*(第\d+章.*?),PT文学$/, "$1"),
+    source_url: chapter.url,
+    source_text: chapter.sourceText,
+    content_hash: await sha256(chapter.sourceText),
+    translation_status: "queued",
+  })));
+  const response = await fetch(`${url}/rest/v1/chapters?on_conflict=book_id,external_id`, {
+    method: "POST",
+    headers: { apikey: key, authorization: `Bearer ${key}`, "content-type": "application/json", Prefer: "resolution=ignore-duplicates" },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error(`Supabase ghi chương thất bại: HTTP ${response.status}.`);
+}
+
+function loadEnv() {
+  const file = awaitableEnv();
+  return { ...file, ...process.env };
+}
+
+function awaitableEnv() {
+  try {
+    const text = readFileSync(".env.local", "utf8");
+    return Object.fromEntries(text.split(/\r?\n/).filter(Boolean).map((line) => { const index = line.indexOf("="); return index > 0 ? [line.slice(0, index), line.slice(index + 1)] : [line, ""]; }));
+  } catch { return {}; }
+}
+
+async function sha256(value) {
+  const bytes = new TextEncoder().encode(value);
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
