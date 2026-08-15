@@ -71,10 +71,11 @@ async function crawlPiaotiaChapters(startUrl: string, limit: number) {
 async function piaotiaChapterUrl(number: number) {
   const indexUrl = "https://www.piaotia.com/html/15/15390/";
   let response = await fetch(indexUrl, { headers: { accept: "text/html", "user-agent": "TangThuCac/1.0 personal reader" }, cache: "no-store" });
-  if (!response.ok) response = await fetch(`https://r.jina.ai/http://www.piaotia.com/html/15/15390/`, { headers: { accept: "text/plain" }, cache: "no-store" });
+  let viaReader = false;
+  if (!response.ok) { response = await fetch(`https://r.jina.ai/http://www.piaotia.com/html/15/15390/`, { headers: { accept: "text/plain" }, cache: "no-store" }); viaReader = true; }
   if (!response.ok) throw new Error(`Piaotia trả về HTTP ${response.status}.`);
   const bytes = await response.arrayBuffer();
-  const html = new TextDecoder("gb18030").decode(bytes);
+  const html = new TextDecoder(viaReader ? "utf-8" : "gb18030").decode(bytes);
   const href = html.match(new RegExp(`href=["']([^"']+)["'][^>]*>\\s*第${number}章`))?.[1]
     ?? html.match(new RegExp(`\\[第${number}章[^\\]]*\\]\\(([^)]+)\\)`))?.[1];
   if (!href) throw new Error(`Không tìm thấy chương ${number} trên Piaotia.`);
