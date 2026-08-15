@@ -7,8 +7,10 @@ export async function POST(request: NextRequest) {
     const body = await request.json() as { chapterUrl?: string };
     if (!body.chapterUrl) return NextResponse.json({ error: "Thiếu URL chương." }, { status: 400 });
     const chapterUrl = new URL(body.chapterUrl);
-    if (chapterUrl.protocol !== "https:" || !["m.xsw.tw", "www.xsw.tw"].includes(chapterUrl.hostname) || !/^\/\d+\/\d+\.html$/.test(chapterUrl.pathname)) {
-      return NextResponse.json({ error: "Chỉ nhận URL chương HTTPS từ m.xsw.tw." }, { status: 400 });
+    const isXsw = ["m.xsw.tw", "www.xsw.tw"].includes(chapterUrl.hostname) && /^\/\d+\/\d+\.html$/.test(chapterUrl.pathname);
+    const isPiaotia = ["www.piaotia.com", "piaotia.com"].includes(chapterUrl.hostname) && /^\/html\/\d+\/\d+\/\d+\.html$/.test(chapterUrl.pathname);
+    if (chapterUrl.protocol !== "https:" || (!isXsw && !isPiaotia)) {
+      return NextResponse.json({ error: "Chỉ nhận URL chương HTTPS từ m.xsw.tw hoặc Piaotia." }, { status: 400 });
     }
     const { data: book, error: bookError } = await user.database.from("books").insert({
       owner_id: user.id,

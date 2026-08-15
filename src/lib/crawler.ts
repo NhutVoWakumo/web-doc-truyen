@@ -1,7 +1,8 @@
 import * as cheerio from "cheerio";
 import { createHash } from "node:crypto";
 
-const ALLOWED_HOSTS = new Set(["m.xsw.tw", "www.xsw.tw"]);
+const XSW_HOSTS = new Set(["m.xsw.tw", "www.xsw.tw"]);
+const PIAOTIA_HOSTS = new Set(["www.piaotia.com", "piaotia.com"]);
 
 export type CrawledChapter = {
   novelTitle: string;
@@ -16,11 +17,10 @@ export type CrawledChapter = {
 
 export function assertSupportedSource(rawUrl: string) {
   const url = new URL(rawUrl);
-  if (url.protocol !== "https:" || !ALLOWED_HOSTS.has(url.hostname)) {
-    throw new Error("Nguồn chưa được hỗ trợ. Hiện chỉ nhận URL m.xsw.tw qua HTTPS.");
-  }
-  if (!/^\/\d+\/\d+\.html$/.test(url.pathname)) {
-    throw new Error("URL phải là một trang chương truyện hợp lệ.");
+  const isXsw = XSW_HOSTS.has(url.hostname) && /^\/\d+\/\d+\.html$/.test(url.pathname);
+  const isPiaotia = PIAOTIA_HOSTS.has(url.hostname) && /^\/html\/\d+\/\d+\/\d+\.html$/.test(url.pathname);
+  if (url.protocol !== "https:" || (!isXsw && !isPiaotia)) {
+    throw new Error("Chỉ nhận URL chương HTTPS từ m.xsw.tw hoặc Piaotia.");
   }
   return url;
 }
@@ -34,6 +34,7 @@ export async function crawlChapter(rawUrl: string): Promise<CrawledChapter> {
   const $ = cheerio.load(html);
   $("script, style, noscript, iframe, nav, footer, header").remove();
 
+  if (PIAOTIA_HOSTS.has(url.hostname)) return chapterFromPiaotia(url, html);
   const headings = $("h1, h2, h3").map((_, element) => clean($(element).text())).get();
   const novelTitle = headings.find((heading) => !/第\s*\d+\s*章/.test(heading)) || "Truyện chưa có tên";
   const title = headings.find((heading) => /第\s*\d+\s*章/.test(heading)) || clean($("title").text()).split("-")[0] || "Chương chưa có tiêu đề";
@@ -61,6 +62,25 @@ export async function crawlChapter(rawUrl: string): Promise<CrawledChapter> {
   };
 }
 
+function chapterFromPiaotia(url: URL, html: string): CrawledChapter {
+  const heading = clean(html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ?? "");
+  const title = heading.match(/第\s*\d+\s*章.*$/)?.[0] ?? "Chương chưa có tiêu đề";
+  const sourceText = paragraphs(clean(html.match(/<\/table>\s*<br\s*\/?>([\s\S]*?)<\/div>\s*<!--/i)?.[1] ?? ""));
+  const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
+  if (!externalId || sourceText.length < 80) throw new Error("Không tìm được nội dung chương đủ tin cậy từ Piaotia.");
+  const nextHref = html.match(/\bnext_page\s*=\s*["']([^"']+)/i)?.[1] ?? null;
+  return {
+    novelTitle: clean(heading.slice(0, Math.max(0, heading.indexOf(title)))) || "Truyện chưa có tên",
+    externalId,
+    number: Number(title.match(/第\s*(\d+)\s*章/)?.[1]) || null,
+    title,
+    sourceUrl: url.toString(),
+    sourceText,
+    contentHash: createHash("sha256").update(sourceText).digest("hex"),
+    nextChapterUrl: nextHref ? new URL(nextHref, url).toString() : null,
+  };
+}
+
 async function fetchSource(url: URL): Promise<{ kind: "html"; html: string } | { kind: "reader"; markdown: string }> {
   try {
     const response = await fetch(url, {
@@ -71,7 +91,10 @@ async function fetchSource(url: URL): Promise<{ kind: "html"; html: string } | {
       cache: "no-store",
     });
     if (!response.ok) throw new Error(`Nguồn trả về HTTP ${response.status}.`);
-    return { kind: "html", html: await response.text() };
+    const bytes = await response.arrayBuffer();
+    const charset = new TextDecoder("windows-1252").decode(bytes).match(/charset\s*=\s*["']?([\w-]+)/i)?.[1]?.toLowerCase();
+    const encoding = charset === "gb2312" || charset === "gbk" ? "gb18030" : charset === "big5" ? "big5" : "utf-8";
+    return { kind: "html", html: new TextDecoder(encoding).decode(bytes) };
   } catch (directError) {
     const readerUrl = `https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`;
     const response = await fetch(readerUrl, { headers: { accept: "text/plain" }, cache: "no-store" });

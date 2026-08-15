@@ -136,7 +136,9 @@ async function refreshModels(env: Env) {
 
 async function crawlChapter(env: Env, sourceUrl: string): Promise<Chapter> {
   const url = new URL(sourceUrl);
-  if (url.protocol !== "https:" || !["m.xsw.tw", "www.xsw.tw"].includes(url.hostname)) throw new Error("Nguồn không được hỗ trợ.");
+  const isXsw = ["m.xsw.tw", "www.xsw.tw"].includes(url.hostname) && /^\/\d+\/\d+\.html$/.test(url.pathname);
+  const isPiaotia = ["www.piaotia.com", "piaotia.com"].includes(url.hostname) && /^\/html\/\d+\/\d+\/\d+\.html$/.test(url.pathname);
+  if (url.protocol !== "https:" || (!isXsw && !isPiaotia)) throw new Error("Nguồn không được hỗ trợ.");
   if (!env.CRAWL_BRIDGE_URL || !env.CRAWL_BRIDGE_SECRET) throw new NonRetriableError("Crawler bridge chưa được cấu hình.");
   const response = await fetch(`${env.CRAWL_BRIDGE_URL.replace(/\/$/, "")}?url=${encodeURIComponent(url.toString())}`, { headers: { "x-crawl-bridge-secret": env.CRAWL_BRIDGE_SECRET } });
   const payload = await response.json().catch(() => null) as Omit<Chapter, "contentHash"> | { error?: string } | null;
