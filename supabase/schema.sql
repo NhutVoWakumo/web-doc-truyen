@@ -130,7 +130,9 @@ drop policy if exists "Users read their own role" on public.app_users;
 drop policy if exists "Users read their own access" on public.app_users;
 create policy "Users read their own access" on public.app_users for select using (auth.uid() = user_id and enabled = true);
 drop policy if exists "Enabled users read cached models" on public.provider_models;
-create policy "Enabled users read cached models" on public.provider_models for select using (exists (select 1 from public.app_users where app_users.user_id = auth.uid() and app_users.enabled));
+drop policy if exists "Authenticated users read cached models" on public.provider_models;
+-- Model IDs are non-sensitive; provider credentials never leave the Worker.
+create policy "Authenticated users read cached models" on public.provider_models for select to authenticated using (true);
 drop policy if exists "Users read their AI usage" on public.ai_daily_usage;
 create policy "Users read their AI usage" on public.ai_daily_usage for select using (auth.uid() = owner_id);
 
