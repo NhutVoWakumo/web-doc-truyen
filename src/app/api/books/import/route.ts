@@ -18,9 +18,9 @@ export async function POST(request: NextRequest) {
       last_read_external_id: chapterUrl.pathname.match(/\/(\d+)\.html$/)?.[1] ?? "",
     }).select("id").single();
     if (bookError) throw bookError;
-    const { error: jobError } = await user.database.from("crawl_jobs").insert({ book_id: book.id, requested_by: user.id, source: "manual", kind: "import", start_url: chapterUrl.toString(), max_chapters: 3 });
+    const { error: jobError } = await user.database.from("crawl_jobs").insert({ book_id: book.id, requested_by: user.id, source: "manual", kind: "backfill", start_url: chapterUrl.toString(), max_chapters: 3 });
     if (jobError) throw jobError;
-    return NextResponse.json({ bookId: book.id, queued: true, message: "Đã xếp hàng lấy chương. Worker sẽ xử lý trong tối đa 5 phút." });
+    return NextResponse.json({ bookId: book.id, queued: true, message: "Đã xếp hàng tải các chương từ mốc này về thư khố." });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể thêm truyện." }, { status: 400 });
   }

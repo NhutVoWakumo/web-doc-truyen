@@ -46,7 +46,7 @@ create table if not exists public.crawl_jobs (
   requested_by uuid references auth.users(id) on delete set null,
   status text not null default 'queued' check (status in ('queued', 'running', 'done', 'failed')),
   source text not null default 'manual' check (source in ('manual', 'schedule')),
-  kind text not null default 'prefetch' check (kind in ('import', 'prefetch')),
+  kind text not null default 'prefetch' check (kind in ('import', 'prefetch', 'backfill')),
   start_url text,
   max_chapters integer not null default 3 check (max_chapters between 1 and 3),
   attempts integer not null default 0,
@@ -56,7 +56,9 @@ create table if not exists public.crawl_jobs (
   finished_at timestamptz,
   error_message text
 );
-alter table public.crawl_jobs add column if not exists kind text not null default 'prefetch' check (kind in ('import', 'prefetch'));
+alter table public.crawl_jobs add column if not exists kind text not null default 'prefetch';
+alter table public.crawl_jobs drop constraint if exists crawl_jobs_kind_check;
+alter table public.crawl_jobs add constraint crawl_jobs_kind_check check (kind in ('import', 'prefetch', 'backfill'));
 alter table public.crawl_jobs add column if not exists start_url text;
 alter table public.crawl_jobs add column if not exists max_chapters integer not null default 3 check (max_chapters between 1 and 3);
 alter table public.crawl_jobs add column if not exists attempts integer not null default 0;

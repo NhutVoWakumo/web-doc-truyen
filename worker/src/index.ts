@@ -9,7 +9,7 @@ interface Env {
 interface ScheduledEvent { readonly cron: string; readonly scheduledTime: number; }
 interface ExecutionContext { waitUntil(promise: Promise<unknown>): void; }
 
-type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch"; start_url: string | null; max_chapters: number; attempts: number };
+type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "backfill"; start_url: string | null; max_chapters: number; attempts: number };
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
 type Chapter = { externalId: string; number: number | null; title: string; novelTitle: string; sourceUrl: string; sourceText: string; contentHash: string; nextUrl: string | null };
 class NonRetriableError extends Error {}
@@ -76,7 +76,7 @@ async function runQueue(env: Env) {
 
 async function processCrawlJob(env: Env, job: CrawlJob) {
   let startUrl = job.start_url;
-  if (job.kind === "prefetch") {
+  if ((job.kind === "prefetch" || job.kind === "backfill") && !startUrl) {
     const latest = await rest<{ source_url: string }[]>(env, `/rest/v1/chapters?book_id=eq.${job.book_id}&select=source_url&order=chapter_number.desc.nullslast&limit=1`);
     if (!latest[0]) throw new Error("Truyện chưa có chương để lấy tiếp.");
     startUrl = (await crawlChapter(latest[0].source_url)).nextUrl;
@@ -94,14 +94,10 @@ async function processCrawlJob(env: Env, job: CrawlJob) {
     method: "POST", headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
     body: JSON.stringify(chapters.map((chapter) => ({ book_id: job.book_id, external_id: chapter.externalId, chapter_number: chapter.number, title: chapter.title, source_url: chapter.sourceUrl, source_text: chapter.sourceText, content_hash: chapter.contentHash, translation_status: "queued" }))),
   });
-  if (job.kind === "import") await rest(env, `/rest/v1/books?id=eq.${job.book_id}`, { method: "PATCH", body: JSON.stringify({ title: chapters[0].novelTitle, last_read_external_id: chapters[0].externalId, last_read_number: chapters[0].number, updated_at: new Date().toISOString() }) });
-  const [book] = await rest<{ owner_id: string }[]>(env, `/rest/v1/books?id=eq.${job.book_id}&select=owner_id`);
-  const [settings] = book ? await rest<{ ai_model: string | null }[]>(env, `/rest/v1/app_settings?owner_id=eq.${book.owner_id}&select=ai_model`) : [];
-  if (settings?.ai_model) {
-    const inserted = await rest<{ id: string; translated_text: string | null }[]>(env, `/rest/v1/chapters?book_id=eq.${job.book_id}&select=id,translated_text`);
-    const needsTranslation = inserted.filter((chapter) => !chapter.translated_text).map((chapter) => ({ chapter_id: chapter.id }));
-    if (needsTranslation.length) await rest(env, "/rest/v1/translation_jobs?on_conflict=chapter_id", { method: "POST", headers: { Prefer: "resolution=ignore-duplicates" }, body: JSON.stringify(needsTranslation) });
-  }
+  if (job.kind === "import" || job.kind === "backfill") await rest(env, `/rest/v1/books?id=eq.${job.book_id}`, { method: "PATCH", body: JSON.stringify({ title: chapters[0].novelTitle, updated_at: new Date().toISOString() }) });
+  // Crawling is deliberately isolated from AI. It only stores source_text; a
+  // translation job is created later when the reader actually opens a chapter.
+  if (job.kind === "backfill" && next) return continueBackfill(env, job.id, next);
   await done(env, "crawl_jobs", job.id);
 }
 
@@ -140,24 +136,28 @@ async function crawlChapter(sourceUrl: string): Promise<Chapter> {
   const url = new URL(sourceUrl);
   if (url.protocol !== "https:" || !["m.xsw.tw", "www.xsw.tw"].includes(url.hostname)) throw new Error("Nguồn không được hỗ trợ.");
   let html = "";
-  try { const response = await fetch(url, { headers: { "user-agent": "TangThuCac/1.0 personal reader", accept: "text/html" } }); if (!response.ok) throw new Error(); html = await response.text(); }
-  catch {
-    // The Reader's default Markdown omits site navigation. Request sanitized HTML
-    // so the normal parser can retain the next-chapter link when the source blocks
-    // Cloudflare's egress IP.
-    const response = await fetch(`https://r.jina.ai/${url.protocol}//${url.hostname}${url.pathname}${url.search}`, {
+  try {
+    // The source may serve a 200 bot-interstitial with no navigation to Workers.
+    // Jina's sanitized HTML preserves both #nr1 content and 下一章 reliably.
+    const response = await fetch(`https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`, {
       headers: { "x-return-format": "html" },
     });
+    if (!response.ok) throw new Error();
+    html = await response.text();
+  } catch {
+    const response = await fetch(url, { headers: { "user-agent": "TangThuCac/1.0 personal reader", accept: "text/html" } });
     if (!response.ok) throw new Error("Nguồn không thể truy cập.");
     html = await response.text();
   }
-  const title = clean(first(html, /<h1[^>]*>([\s\S]*?)<\/h1>/i) ?? first(html, /^Title:\s*(.+)$/m) ?? "Chương chưa có tiêu đề");
-  const content = clean(first(html, /id=["'](?:novelcontent|content|BookText)["'][^>]*>([\s\S]*?)<\/div>/i) ?? html.split(/^Markdown Content:\s*$/m)[1] ?? "");
+  const documentTitle = clean(first(html, /<title[^>]*>([\s\S]*?)<\/title>/i) ?? first(html, /^Title:\s*(.+)$/m) ?? "");
+  const [chapterTitle = "Chương chưa có tiêu đề", novelTitle = "Truyện chưa có tên"] = documentTitle.split("-").map(clean);
+  const content = clean(first(html, /id=["'](?:novelcontent|content|BookText|nr1)["'][^>]*>([\s\S]*?)<\/div>/i) ?? html.split(/^Markdown Content:\s*$/m)[1] ?? "");
   if (content.length < 80) throw new Error("Không đọc được nội dung chương.");
-  const nextHref = first(html, /<a[^>]+href=["']([^"']+)["'][^>]*>\s*下一章\s*<\/a>/i);
+  const nextHref = first(html, /<a[^>]+id=["'](?:pb_next|pb_next1)["'][^>]*href=["']([^"']+)/i)
+    ?? first(html, /<a[^>]+href=["']([^"']+)["'][^>]*>\s*下一章\s*<\/a>/i);
   const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
   if (!externalId) throw new Error("Không xác định mã chương.");
-  return { externalId, number: Number(title.match(/第\s*(\d+)\s*章/)?.[1]) || null, title, novelTitle: clean(first(html, /<title[^>]*>([\s\S]*?)<\/title>/i) ?? "Truyện chưa có tên").split("-").slice(-1)[0] || "Truyện chưa có tên", sourceUrl: url.toString(), sourceText: content, contentHash: await sha256(content), nextUrl: nextHref ? new URL(nextHref, url).toString() : null };
+  return { externalId, number: Number(chapterTitle.match(/第\s*(\d+)\s*章/)?.[1]) || null, title: chapterTitle, novelTitle, sourceUrl: url.toString(), sourceText: content, contentHash: await sha256(content), nextUrl: nextHref ? new URL(nextHref, url).toString() : null };
 }
 
 function first(value: string, expression: RegExp) { return value.match(expression)?.[1] ?? null; }
@@ -175,6 +175,12 @@ async function rest<T = unknown>(env: Env, path: string, init: RequestInit = {})
 }
 async function rpc<T>(env: Env, name: string, body: unknown = {}) { return rest<T>(env, `/rest/v1/rpc/${name}`, { method: "POST", body: JSON.stringify(body) }); }
 async function done(env: Env, table: string, id: string) { await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "done", finished_at: new Date().toISOString(), locked_at: null, error_message: null }) }); }
+async function continueBackfill(env: Env, id: string, nextUrl: string) {
+  await rest(env, `/rest/v1/crawl_jobs?id=eq.${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status: "queued", start_url: nextUrl, attempts: 0, next_run_at: new Date(Date.now() + 15_000).toISOString(), locked_at: null, error_message: null }),
+  });
+}
 async function retry(env: Env, table: string, id: string, attempts: number, error: unknown) { const failed = attempts >= 4; const next = new Date(Date.now() + Math.min(60, 2 ** attempts) * 60_000).toISOString(); await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: failed ? "failed" : "queued", next_run_at: next, locked_at: null, error_message: error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi." }) }); }
 async function handleFailure(env: Env, table: string, id: string, attempts: number, error: unknown) { if (error instanceof NonRetriableError) return rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: error.message.slice(0, 500) }) }); return retry(env, table, id, attempts, error); }
 async function deferForBudget(env: Env, id: string) { const tomorrow = new Date(); tomorrow.setUTCHours(24, 5, 0, 0); await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: tomorrow.toISOString(), locked_at: null, error_message: "Đã chạm giới hạn AI an toàn trong ngày; tự thử lại ngày mai." }) }); }
