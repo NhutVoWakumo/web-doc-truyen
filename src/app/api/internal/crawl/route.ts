@@ -15,10 +15,12 @@ export async function GET(request: NextRequest) {
 }
 
 async function crawl(url: URL): Promise<CrawledChapter> {
-  const direct = parse(await fetchHtml(url.toString()), url);
+  const directHtml = await fetchHtml(url.toString());
+  const direct = parse(directHtml, url);
   if (direct) return direct;
-  const fallback = parse(await fetchHtml(`https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`, { "x-return-format": "html" }), url);
-  if (!fallback) throw new Error("Không đọc được nội dung hoặc liên kết chương từ nguồn.");
+  const fallbackHtml = await fetchHtml(`https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`, { "x-return-format": "html" });
+  const fallback = parse(fallbackHtml, url);
+  if (!fallback) throw new Error(`Không đọc được nội dung hoặc liên kết chương từ nguồn (direct=${directHtml.length}, fallback=${fallbackHtml.length}).`);
   return fallback;
 }
 
