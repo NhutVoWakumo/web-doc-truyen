@@ -18,6 +18,13 @@ export function databaseForToken(token: string) {
   });
 }
 
+export function serviceDatabase() {
+  const { url } = publicCredentials();
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!key) throw new Error("Supabase service role chưa được cấu hình.");
+  return createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
+}
+
 export async function requireAllowedUser(request: NextRequest): Promise<AppUser> {
   const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
   if (!token) throw new Error("Bạn cần đăng nhập để thực hiện thao tác này.");

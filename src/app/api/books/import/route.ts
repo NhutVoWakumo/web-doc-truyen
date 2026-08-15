@@ -1,4 +1,5 @@
 import { requireAllowedUser } from "@/lib/access";
+import { crawlAndStore } from "@/lib/crawl-store";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function POST(request: NextRequest) {
@@ -20,9 +21,8 @@ export async function POST(request: NextRequest) {
       last_read_external_id: chapterUrl.pathname.match(/\/(\d+)\.html$/)?.[1] ?? "",
     }).select("id").single();
     if (bookError) throw bookError;
-    const { error: jobError } = await user.database.from("crawl_jobs").insert({ book_id: book.id, requested_by: user.id, source: "manual", kind: "backfill", start_url: chapterUrl.toString(), max_chapters: 3 });
-    if (jobError) throw jobError;
-    return NextResponse.json({ bookId: book.id, queued: true, message: "Đã xếp hàng tải các chương từ mốc này về thư khố." });
+    const result = await crawlAndStore(user.database, book.id, { startUrl: chapterUrl.toString(), limit: 3 });
+    return NextResponse.json({ bookId: book.id, queued: false, message: `Đã lấy ${result.count} chương nguồn từ mốc này.` });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể thêm truyện." }, { status: 400 });
   }
