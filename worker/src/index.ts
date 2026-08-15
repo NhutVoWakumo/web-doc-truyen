@@ -4,6 +4,8 @@ interface Env {
   AI_BASE_URL: string;
   AI_API_KEY: string;
   SIGNUP_SECRET: string;
+  CRAWL_BRIDGE_URL: string;
+  CRAWL_BRIDGE_SECRET: string;
   AI_SAFETY_MODE?: string;
 }
 interface ScheduledEvent { readonly cron: string; readonly scheduledTime: number; }
@@ -79,13 +81,13 @@ async function processCrawlJob(env: Env, job: CrawlJob) {
   if ((job.kind === "prefetch" || job.kind === "backfill") && !startUrl) {
     const latest = await rest<{ source_url: string }[]>(env, `/rest/v1/chapters?book_id=eq.${job.book_id}&select=source_url&order=chapter_number.desc.nullslast&limit=1`);
     if (!latest[0]) throw new Error("Truyện chưa có chương để lấy tiếp.");
-    startUrl = (await crawlChapter(latest[0].source_url)).nextUrl;
+    startUrl = (await crawlChapter(env, latest[0].source_url)).nextUrl;
   }
   if (!startUrl) throw new Error("Không tìm được liên kết chương kế tiếp từ nguồn.");
   const chapters: Chapter[] = [];
   let next: string | null = startUrl;
   while (next && chapters.length < job.max_chapters) {
-    const chapter = await crawlChapter(next);
+    const chapter = await crawlChapter(env, next);
     chapters.push(chapter);
     next = chapter.nextUrl;
   }
@@ -132,36 +134,15 @@ async function refreshModels(env: Env) {
   await rest(env, "/rest/v1/provider_models", { method: "POST", headers: { Prefer: "resolution=merge-duplicates" }, body: JSON.stringify(models.map((id) => ({ id, refreshed_at: new Date().toISOString() }))) });
 }
 
-async function crawlChapter(sourceUrl: string): Promise<Chapter> {
+async function crawlChapter(env: Env, sourceUrl: string): Promise<Chapter> {
   const url = new URL(sourceUrl);
   if (url.protocol !== "https:" || !["m.xsw.tw", "www.xsw.tw"].includes(url.hostname)) throw new Error("Nguồn không được hỗ trợ.");
-  let html = "";
-  try {
-    // The source may serve a 200 bot-interstitial with no navigation to Workers.
-    // Jina's sanitized HTML preserves both #nr1 content and 下一章 reliably.
-    const response = await fetch(`https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`, {
-      headers: { "x-return-format": "html" },
-    });
-    if (!response.ok) throw new Error();
-    html = await response.text();
-  } catch {
-    const response = await fetch(url, { headers: { "user-agent": "TangThuCac/1.0 personal reader", accept: "text/html" } });
-    if (!response.ok) throw new Error("Nguồn không thể truy cập.");
-    html = await response.text();
-  }
-  const documentTitle = clean(first(html, /<title[^>]*>([\s\S]*?)<\/title>/i) ?? first(html, /^Title:\s*(.+)$/m) ?? "");
-  const [chapterTitle = "Chương chưa có tiêu đề", novelTitle = "Truyện chưa có tên"] = documentTitle.split("-").map(clean);
-  const content = clean(first(html, /id=["'](?:novelcontent|content|BookText|nr1)["'][^>]*>([\s\S]*?)<\/div>/i) ?? html.split(/^Markdown Content:\s*$/m)[1] ?? "");
-  if (content.length < 80) throw new Error("Không đọc được nội dung chương.");
-  const nextHref = first(html, /<a[^>]+id=["'](?:pb_next|pb_next1)["'][^>]*href=["']([^"']+)/i)
-    ?? first(html, /<a[^>]+href=["']([^"']+)["'][^>]*>\s*下一章\s*<\/a>/i);
-  const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
-  if (!externalId) throw new Error("Không xác định mã chương.");
-  return { externalId, number: Number(chapterTitle.match(/第\s*(\d+)\s*章/)?.[1]) || null, title: chapterTitle, novelTitle, sourceUrl: url.toString(), sourceText: content, contentHash: await sha256(content), nextUrl: nextHref ? new URL(nextHref, url).toString() : null };
+  if (!env.CRAWL_BRIDGE_URL || !env.CRAWL_BRIDGE_SECRET) throw new NonRetriableError("Crawler bridge chưa được cấu hình.");
+  const response = await fetch(`${env.CRAWL_BRIDGE_URL.replace(/\/$/, "")}?url=${encodeURIComponent(url.toString())}`, { headers: { "x-crawl-bridge-secret": env.CRAWL_BRIDGE_SECRET } });
+  const payload = await response.json().catch(() => null) as Omit<Chapter, "contentHash"> | { error?: string } | null;
+  if (!response.ok || !payload || !("sourceText" in payload) || !payload.sourceText || !payload.externalId) throw new Error((payload && "error" in payload && payload.error) || "Nguồn không thể truy cập.");
+  return { ...payload, contentHash: await sha256(payload.sourceText) };
 }
-
-function first(value: string, expression: RegExp) { return value.match(expression)?.[1] ?? null; }
-function clean(value: string) { return value.replace(/<[^>]+>/g, "\n").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n\n").trim(); }
 async function sha256(value: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)))].map((byte) => byte.toString(16).padStart(2, "0")).join(""); }
 function constantTimeEqual(left: string, right: string) { const a = new TextEncoder().encode(left); const b = new TextEncoder().encode(right); if (!a.length || !b.length) return false; let diff = a.length ^ b.length; for (let i = 0; i < Math.max(a.length, b.length); i += 1) diff |= (a[i % a.length] ?? 0) ^ (b[i % b.length] ?? 0); return diff === 0; }
 function adminHeaders(env: Env) { return { apikey: env.SUPABASE_SERVICE_ROLE_KEY, authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`, "content-type": "application/json" }; }
