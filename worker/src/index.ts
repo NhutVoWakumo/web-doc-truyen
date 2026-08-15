@@ -60,7 +60,7 @@ async function signup(request: Request, env: Env) {
 
 async function runQueue(env: Env) {
   const limits = safetyLimits(env);
-  await refreshModels(env).catch(() => undefined);
+  await refreshModels(env).catch((error) => console.error("Model refresh failed", error instanceof Error ? error.message : "Unknown provider error"));
   for (let count = 0; count < 1; count += 1) {
     const [job] = await rpc<CrawlJob[]>(env, "claim_crawl_job");
     if (!job) break;
