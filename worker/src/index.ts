@@ -141,7 +141,16 @@ async function crawlChapter(sourceUrl: string): Promise<Chapter> {
   if (url.protocol !== "https:" || !["m.xsw.tw", "www.xsw.tw"].includes(url.hostname)) throw new Error("Nguồn không được hỗ trợ.");
   let html = "";
   try { const response = await fetch(url, { headers: { "user-agent": "TangThuCac/1.0 personal reader", accept: "text/html" } }); if (!response.ok) throw new Error(); html = await response.text(); }
-  catch { const response = await fetch(`https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`); if (!response.ok) throw new Error("Nguồn không thể truy cập."); html = await response.text(); }
+  catch {
+    // The Reader's default Markdown omits site navigation. Request sanitized HTML
+    // so the normal parser can retain the next-chapter link when the source blocks
+    // Cloudflare's egress IP.
+    const response = await fetch(`https://r.jina.ai/${url.protocol}//${url.hostname}${url.pathname}${url.search}`, {
+      headers: { "x-return-format": "html" },
+    });
+    if (!response.ok) throw new Error("Nguồn không thể truy cập.");
+    html = await response.text();
+  }
   const title = clean(first(html, /<h1[^>]*>([\s\S]*?)<\/h1>/i) ?? first(html, /^Title:\s*(.+)$/m) ?? "Chương chưa có tiêu đề");
   const content = clean(first(html, /id=["'](?:novelcontent|content|BookText)["'][^>]*>([\s\S]*?)<\/div>/i) ?? html.split(/^Markdown Content:\s*$/m)[1] ?? "");
   if (content.length < 80) throw new Error("Không đọc được nội dung chương.");
@@ -156,7 +165,14 @@ function clean(value: string) { return value.replace(/<[^>]+>/g, "\n").replace(/
 async function sha256(value: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)))].map((byte) => byte.toString(16).padStart(2, "0")).join(""); }
 function constantTimeEqual(left: string, right: string) { const a = new TextEncoder().encode(left); const b = new TextEncoder().encode(right); if (!a.length || !b.length) return false; let diff = a.length ^ b.length; for (let i = 0; i < Math.max(a.length, b.length); i += 1) diff |= (a[i % a.length] ?? 0) ^ (b[i % b.length] ?? 0); return diff === 0; }
 function adminHeaders(env: Env) { return { apikey: env.SUPABASE_SERVICE_ROLE_KEY, authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`, "content-type": "application/json" }; }
-async function rest<T = unknown>(env: Env, path: string, init: RequestInit = {}) { const response = await fetch(`${env.SUPABASE_URL}${path}`, { ...init, headers: { ...adminHeaders(env), ...init.headers } }); if (!response.ok) throw new Error(`Supabase HTTP ${response.status}.`); const text = await response.text(); return (text ? JSON.parse(text) : null) as T; }
+async function rest<T = unknown>(env: Env, path: string, init: RequestInit = {}) {
+  const response = await fetch(`${env.SUPABASE_URL}${path}`, { ...init, headers: { ...adminHeaders(env), ...init.headers } });
+  const text = await response.text();
+  // A short PostgREST error is sufficient to diagnose schema/RPC issues. Secrets
+  // only live in request headers, never in this response or log line.
+  if (!response.ok) throw new Error(`Supabase HTTP ${response.status}: ${text.slice(0, 300)}`);
+  return (text ? JSON.parse(text) : null) as T;
+}
 async function rpc<T>(env: Env, name: string, body: unknown = {}) { return rest<T>(env, `/rest/v1/rpc/${name}`, { method: "POST", body: JSON.stringify(body) }); }
 async function done(env: Env, table: string, id: string) { await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "done", finished_at: new Date().toISOString(), locked_at: null, error_message: null }) }); }
 async function retry(env: Env, table: string, id: string, attempts: number, error: unknown) { const failed = attempts >= 4; const next = new Date(Date.now() + Math.min(60, 2 ** attempts) * 60_000).toISOString(); await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: failed ? "failed" : "queued", next_run_at: next, locked_at: null, error_message: error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi." }) }); }
