@@ -79,5 +79,7 @@ async function piaotiaChapterUrl(number: number) {
   const href = html.match(new RegExp(`href=["']([^"']+)["'][^>]*>\\s*第${number}章`))?.[1]
     ?? html.match(new RegExp(`\\[第${number}章[^\\]]*\\]\\(([^)]+)\\)`))?.[1];
   if (!href) throw new Error(`Không tìm thấy chương ${number} trên Piaotia.`);
-  return new URL(href, indexUrl).toString();
+  const chapterUrl = new URL(href, indexUrl);
+  chapterUrl.protocol = "https:";
+  return chapterUrl.toString();
 }
