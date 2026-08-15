@@ -133,8 +133,7 @@ async function refreshModels(env: Env) {
   const payload = await response.json() as { data?: Array<{ id?: string }> };
   const models = (payload.data ?? []).map((model) => model.id).filter((id): id is string => Boolean(id));
   if (!models.length) return;
-  await rest(env, "/rest/v1/provider_models", { method: "DELETE" });
-  await rest(env, "/rest/v1/provider_models", { method: "POST", body: JSON.stringify(models.map((id) => ({ id }))) });
+  await rest(env, "/rest/v1/provider_models", { method: "POST", headers: { Prefer: "resolution=merge-duplicates" }, body: JSON.stringify(models.map((id) => ({ id, refreshed_at: new Date().toISOString() }))) });
 }
 
 async function crawlChapter(sourceUrl: string): Promise<Chapter> {
