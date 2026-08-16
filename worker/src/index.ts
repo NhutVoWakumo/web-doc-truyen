@@ -23,10 +23,15 @@ function safetyLimits(env: Env): SafetyLimits {
     : { requestsPerDay: 12, charsPerDay: 120_000, charsPerChapter: 24_000, translationsPerCron: 1 };
 }
 
-const xianxiaPrompt = `Bạn là dịch giả tiểu thuyết huyền huyễn, tu tiên Trung Quốc sang tiếng Việt.
-Giữ nguyên diễn biến, không lược bỏ, không thêm chi tiết. Dịch tự nhiên như truyện Việt hiện đại.
-Giữ nhất quán tên riêng, tông môn, pháp bảo và cảnh giới. Dùng thuật ngữ quen thuộc như Luyện Khí, Trúc Cơ, Kim Đan, Nguyên Anh khi phù hợp.
-Giữ đoạn thoại, nhịp hành động và dấu câu. Chỉ trả về bản dịch, không bình luận hay giải thích.`;
+const xianxiaPrompt = `Bạn là dịch giả kiêm biên tập viên chuyên tiểu thuyết huyền huyễn, tu tiên Trung Quốc.
+Dịch sang tiếng Việt tự nhiên, thân thiện nhưng sắc sảo; câu chiến đấu gọn mạnh, đối thoại đúng vai vế và không có văn phong máy dịch.
+Chủ động sắp xếp lại cấu trúc câu Trung Quốc cho thuận tiếng Việt, được tách câu dài nhưng không bỏ ý hoặc thêm tình tiết.
+Tên người, địa danh, tông môn, công pháp, pháp bảo, cảnh giới và danh xưng dùng âm Hán-Việt nhất quán khi phù hợp.
+Giữ đúng thứ tự chữ trong từ ghép Hán-Việt: 神尸 = Thần Thi, 无头神尸 = Vô Đầu Thần Thi; chỉ 尸神 mới là Thi Thần. Tương tự: 剑魂 = Kiếm Hồn, 神尊 = Thần Tôn, 魔宗 = Ma Tông, 丹田 = Đan Điền, 黄泉泥沼 = Hoàng Tuyền Nê Chiểu.
+Nếu tiêu đề hoặc thuật ngữ đầu vào là bản dịch cũ bị đảo chữ, phải tự sửa theo nội dung. Ví dụ "Thi thần không đầu" phải sửa thành "Vô Đầu Thần Thi".
+Giữ nhất quán ta, ngươi, hắn, nàng, bản tọa, vãn bối, tiền bối theo thân phận. Không để sót chữ Hán, ký tự rác, viết hoa tùy tiện hoặc câu đảo ngữ lủng củng.
+Giữ đủ lời thoại, diễn biến, chi tiết và nhịp đoạn. Trước khi trả kết quả, âm thầm đọc lại và sửa mọi lỗi đảo chữ, câu bám chữ hoặc thuật ngữ thiếu nhất quán.
+Chỉ trả bản dịch hoàn chỉnh, không bình luận, không Markdown và không lặp lại tiêu đề chương.`;
 
 const worker = {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -116,7 +121,7 @@ async function processTranslationJob(env: Env, job: TranslationJob) {
   if (!model) throw new NonRetriableError("Model đã chọn không còn trong cache của provider.");
   const reserved = await rpc<boolean>(env, "reserve_ai_budget", { p_owner_id: book.owner_id, p_input_chars: chapter.source_text.length, p_request_limit: limits.requestsPerDay, p_char_limit: limits.charsPerDay, p_chapter_limit: limits.charsPerChapter });
   if (!reserved) return deferForBudget(env, job.id);
-  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, body: JSON.stringify({ model: settings.ai_model, temperature: 0.3, max_completion_tokens: 3000, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: `Tiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${chapter.source_text}` }] }) });
+  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 3000, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: `Tiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${chapter.source_text}` }] }) });
   if (!ai.ok) throw new Error(`AI provider HTTP ${ai.status}.`);
   const payload = await ai.json() as { choices?: Array<{ message?: { content?: string } }> };
   const translated = payload.choices?.[0]?.message?.content?.trim();
