@@ -16,9 +16,10 @@ const index = await readText(INDEX_URL);
 const results = [];
 for (let number = firstChapter; number < firstChapter + count; number += 1) {
   const url = chapterUrl(index, number);
-  const markdown = await readText(`https://r.jina.ai/http://${new URL(url).host}${new URL(url).pathname}`);
+  let markdown = await readText(`https://r.jina.ai/http://${new URL(url).host}${new URL(url).pathname}`);
   const title = markdown.match(/^Title:\s*(.+)$/m)?.[1]?.trim() ?? `Chương ${number}`;
-  const sourceText = clean(markdown.split(/^Markdown Content:\s*$/m)[1] ?? markdown);
+  let sourceText = clean(markdown.split(/^Markdown Content:\s*$/m)[1] ?? markdown);
+  if (sourceText.length < 80) sourceText = await readDirectChapter(url);
   if (sourceText.length < 80) throw new Error(`Chương ${number} không có nội dung đủ dài.`);
   results.push({ number, title, url, characters: sourceText.length, preview: sourceText.slice(0, 100) });
   results.at(-1).sourceText = sourceText;
@@ -31,6 +32,14 @@ async function readText(url) {
   const response = await fetch(url, { headers: { accept: "text/plain", "user-agent": "TangThuCac/1.0 personal reader" } });
   if (!response.ok) throw new Error(`${url} trả về HTTP ${response.status}.`);
   return response.text();
+}
+
+async function readDirectChapter(url) {
+  const response = await fetch(url, { headers: { accept: "text/html", "user-agent": "TangThuCac/1.0 personal reader" } });
+  if (!response.ok) return "";
+  const html = new TextDecoder("gb18030").decode(await response.arrayBuffer());
+  const body = html.match(/<\/table>\s*<br\s*\/?>\s*([\s\S]*?)\s*<\/div>\s*<!--/i)?.[1] ?? "";
+  return clean(body.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " "));
 }
 
 function chapterUrl(index, number) {
