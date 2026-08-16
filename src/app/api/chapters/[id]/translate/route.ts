@@ -1,7 +1,8 @@
 import { requireAllowedUser } from "@/lib/access";
 import { NextRequest, NextResponse } from "next/server";
+export const maxDuration = 60;
 
-const prompt = "Bạn là dịch giả tiểu thuyết huyền huyễn Trung Quốc sang tiếng Việt. Giữ nguyên diễn biến, tên riêng, cảnh giới; dịch tự nhiên, không lược bỏ và chỉ trả về bản dịch.";
+const prompt = "Bạn là dịch giả tiểu thuyết huyền huyễn Trung Quốc sang tiếng Việt. Giữ nguyên diễn biến, tên riêng, cảnh giới; dịch tự nhiên, không lược bỏ. Trả JSON hợp lệ duy nhất: {\"title\":\"tiêu đề Việt\",\"content\":\"bản dịch\"}.";
 
 export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
   try {
@@ -20,9 +21,11 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     const response = await fetch(`${baseUrl.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` }, body: JSON.stringify({ model: settings.ai_model, temperature: 0.3, messages: [{ role: "system", content: prompt }, { role: "user", content: `Tiêu đề chương: ${chapter.title}\n\nNội dung gốc:\n${chapter.source_text}` }] }) });
     if (!response.ok) return NextResponse.json({ error: `AI provider HTTP ${response.status}.` }, { status: 502 });
     const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
-    const translated = data.choices?.[0]?.message?.content?.trim();
-    if (!translated) return NextResponse.json({ error: "AI không trả bản dịch." }, { status: 502 });
-    const { error: saveError } = await user.database.from("chapters").update({ translated_text: translated, translation_status: "ready" }).eq("id", chapter.id);
+    const raw = data.choices?.[0]?.message?.content?.trim();
+    if (!raw) return NextResponse.json({ error: "AI không trả bản dịch." }, { status: 502 });
+    const parsed = JSON.parse(raw.replace(/^```json\s*|\s*```$/g, "")) as { title?: string; content?: string };
+    if (!parsed.content) return NextResponse.json({ error: "AI trả sai định dạng bản dịch." }, { status: 502 });
+    const { error: saveError } = await user.database.from("chapters").update({ title: parsed.title?.trim() || chapter.title, translated_text: parsed.content.trim(), translation_status: "ready" }).eq("id", chapter.id);
     if (saveError) throw saveError;
     return NextResponse.json({ translated: true, message: force ? "Đã dịch lại chương." : "Đã dịch chương." });
   } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể dịch chương." }, { status: 400 }); }

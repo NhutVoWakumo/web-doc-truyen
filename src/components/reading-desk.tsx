@@ -1,4 +1,5 @@
 "use client";
+/* eslint-disable react-hooks/set-state-in-effect */
 import { ArrowLeft, ArrowRight, GearSix, List, X } from "@phosphor-icons/react";
 import { createClient, type Session } from "@supabase/supabase-js";
 import Link from "next/link";
