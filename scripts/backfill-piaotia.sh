@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-from_chapter="${1:-3056}"
+from_chapter="${1:-3048}"
 to_chapter="${2:-3359}"
 max_attempts="${MAX_ATTEMPTS:-5}"
 log_file="${BACKFILL_LOG:-./piaotia-backfill.log}"
+book_id="${CRAWL_BOOK_ID:-$(sed -n 's/^CRAWL_BOOK_ID=//p' .env.local | tail -n 1)}"
 
-if [[ -z "${CRAWL_BOOK_ID:-}" ]]; then
+if [[ -z "$book_id" ]]; then
   echo "Thiếu CRAWL_BOOK_ID." >&2
   exit 2
 fi
@@ -16,11 +17,21 @@ if (( from_chapter > to_chapter )); then
 fi
 
 echo "[$(date '+%F %T')] Bắt đầu backfill ${from_chapter}..${to_chapter}" | tee -a "$log_file"
+existing_chapters="$(CRAWL_BOOK_ID="$book_id" node -e '
+const fs=require("fs");
+const env=Object.fromEntries(fs.readFileSync(".env.local","utf8").split(/\r?\n/).filter(Boolean).map(line=>{const i=line.indexOf("=");return [line.slice(0,i),line.slice(i+1)]}));
+const url=env.SUPABASE_URL||env.NEXT_PUBLIC_SUPABASE_URL; const key=env.SUPABASE_SERVICE_ROLE_KEY;
+(async()=>{const r=await fetch(`${url}/rest/v1/chapters?book_id=eq.${process.env.CRAWL_BOOK_ID}&select=chapter_number&order=chapter_number.asc`,{headers:{apikey:key,authorization:`Bearer ${key}`}});if(!r.ok)throw new Error(`Supabase HTTP ${r.status}`);for(const row of await r.json())console.log(row.chapter_number)})().catch(error=>{console.error(error.message);process.exit(1)})
+')" || exit 1
 for (( chapter=from_chapter; chapter<=to_chapter; chapter++ )); do
+  if grep -qx "$chapter" <<<"$existing_chapters"; then
+    echo "[$(date '+%T')] Chương ${chapter} đã có, bỏ qua" | tee -a "$log_file"
+    continue
+  fi
   success=0
   for (( attempt=1; attempt<=max_attempts; attempt++ )); do
     echo "[$(date '+%T')] Chương ${chapter} (lần ${attempt}/${max_attempts})" | tee -a "$log_file"
-    if npm run crawl:piaotia -- "$chapter" 1 --write >>"$log_file" 2>&1; then
+    if CRAWL_BOOK_ID="$book_id" npm run crawl:piaotia -- "$chapter" 1 --write >>"$log_file" 2>&1; then
       success=1
       break
     fi
