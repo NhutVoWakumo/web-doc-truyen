@@ -1,0 +1,140 @@
+export type Book = {
+  id: string;
+  title: string;
+  last_read_external_id: string | null;
+  last_read_number: number | null;
+};
+
+export type ChapterSummary = {
+  id: string;
+  external_id: string;
+  chapter_number: number | null;
+  title: string;
+  translation_status: "queued" | "translating" | "ready" | "failed";
+};
+
+export type ChapterDetail = ChapterSummary & {
+  source_text: string | null;
+  translated_text: string | null;
+};
+
+type ReaderCache = {
+  version: 1;
+  userId: string;
+  book: Book;
+  chapters: ChapterSummary[];
+  currentNumber: number | null;
+  details: Record<string, ChapterDetail>;
+  detailOrder: string[];
+  savedAt: number;
+};
+
+const memory = new Map<string, ReaderCache>();
+const lastPathKey = "xian-reader:last-path";
+const maxCachedDetails = 6;
+
+function storageKey(userId: string) {
+  return `xian-reader:library:v1:${userId}`;
+}
+
+export function chapterPath(chapterNumber: number | null) {
+  return chapterNumber ? `/chapters/${chapterNumber}` : "/";
+}
+
+export function readLastReaderPath() {
+  if (typeof window === "undefined") return "/";
+  return window.localStorage.getItem(lastPathKey) ?? "/";
+}
+
+export function writeLastReaderPath(chapterNumber: number | null) {
+  if (typeof window === "undefined" || !chapterNumber) return;
+  window.localStorage.setItem(lastPathKey, chapterPath(chapterNumber));
+  window.dispatchEvent(new Event("reader-path-change"));
+}
+
+export function subscribeLastReaderPath(callback: () => void) {
+  window.addEventListener("reader-path-change", callback);
+  window.addEventListener("storage", callback);
+  return () => {
+    window.removeEventListener("reader-path-change", callback);
+    window.removeEventListener("storage", callback);
+  };
+}
+
+export function readReaderCache(userId: string): ReaderCache | null {
+  const cached = memory.get(userId);
+  if (cached) return cached;
+  if (typeof window === "undefined") return null;
+  try {
+    const parsed = JSON.parse(window.sessionStorage.getItem(storageKey(userId)) ?? "null") as ReaderCache | null;
+    if (!parsed || parsed.version !== 1 || parsed.userId !== userId) return null;
+    memory.set(userId, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function persist(cache: ReaderCache) {
+  memory.set(cache.userId, cache);
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(storageKey(cache.userId), JSON.stringify(cache));
+  } catch {
+    // A private browsing quota should never prevent the reader from working.
+  }
+}
+
+export function rememberLibrary(userId: string, book: Book, chapters: ChapterSummary[], currentNumber: number | null) {
+  const previous = readReaderCache(userId);
+  const next: ReaderCache = {
+    version: 1,
+    userId,
+    book,
+    chapters,
+    currentNumber,
+    details: previous?.details ?? {},
+    detailOrder: previous?.detailOrder ?? [],
+    savedAt: Date.now(),
+  };
+  persist(next);
+  return next;
+}
+
+export function rememberCurrentChapter(userId: string, currentNumber: number | null) {
+  const cache = readReaderCache(userId);
+  if (!cache) return;
+  persist({ ...cache, currentNumber, savedAt: Date.now() });
+  writeLastReaderPath(currentNumber);
+}
+
+export function readCachedDetail(userId: string, chapterId: string) {
+  return readReaderCache(userId)?.details[chapterId] ?? null;
+}
+
+export function rememberChapterDetail(userId: string, detail: ChapterDetail) {
+  const cache = readReaderCache(userId);
+  if (!cache) return;
+  const detailOrder = [detail.id, ...cache.detailOrder.filter((id) => id !== detail.id)].slice(0, maxCachedDetails);
+  const details = Object.fromEntries(detailOrder.map((id) => [id, id === detail.id ? detail : cache.details[id]]).filter((entry) => entry[1]));
+  const chapters = cache.chapters.map((chapter) => chapter.id === detail.id ? summaryFromDetail(detail) : chapter);
+  persist({ ...cache, chapters, details, detailOrder, savedAt: Date.now() });
+}
+
+export function forgetChapterDetail(userId: string, chapterId: string) {
+  const cache = readReaderCache(userId);
+  if (!cache) return;
+  const details = { ...cache.details };
+  delete details[chapterId];
+  persist({ ...cache, details, detailOrder: cache.detailOrder.filter((id) => id !== chapterId), savedAt: Date.now() });
+}
+
+export function summaryFromDetail(detail: ChapterDetail): ChapterSummary {
+  return {
+    id: detail.id,
+    external_id: detail.external_id,
+    chapter_number: detail.chapter_number,
+    title: detail.title,
+    translation_status: detail.translation_status,
+  };
+}

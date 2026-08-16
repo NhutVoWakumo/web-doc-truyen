@@ -13,7 +13,10 @@
 
 * { box-sizing: border-box; }
 
-html { background: var(--paper); }
+html {
+  background: var(--paper);
+  scroll-padding-top: 5rem;
+}
 
 body {
   margin: 0;
@@ -22,7 +25,7 @@ body {
   font-family: Arial, Helvetica, sans-serif;
 }
 
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 
 ::selection { background: #a9d6ca; color: #102928; }
 
@@ -41,5 +44,14 @@ button, input { font: inherit; }
     --jade: #74c8b5;
     --jade-soft: #193c39;
     --night: #0e1719;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

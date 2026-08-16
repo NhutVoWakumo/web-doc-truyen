@@ -1,24 +1,29 @@
 "use client";
 
-import { CheckCircle, CaretLeft, CircleNotch, Key, Sparkle, WarningCircle } from "@phosphor-icons/react";
-import { createClient, type Session, type SupabaseClient } from "@supabase/supabase-js";
+import { CheckCircle, CaretLeft, CircleNotch, Key, Minus, Plus, Sparkle, TextAa, WarningCircle } from "@phosphor-icons/react";
+import { type Session } from "@supabase/supabase-js";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { readLastReaderPath, subscribeLastReaderPath } from "@/lib/reader-cache";
+import { readerFontOptions, readerFontStack, readerPreferencesServerSnapshot, readerPreferencesSnapshot, subscribeReaderPreferences, writeReaderPreferences, type ReaderPreferences } from "@/lib/reader-preferences";
+import { getSupabaseBrowserClient } from "@/lib/supabase-browser";
 
 type SettingsResponse = { configured: boolean; model: string | null; error?: string };
 
 export function AISettingsPanel() {
-  const supabase = useMemo<SupabaseClient | null>(() => {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-    return url && key ? createClient(url, key) : null;
-  }, []);
+  const supabase = useMemo(() => getSupabaseBrowserClient(), []);
   const [session, setSession] = useState<Session | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [models, setModels] = useState<string[]>([]);
   const [model, setModel] = useState("");
   const [loading, setLoading] = useState(false);
+  const readerHref = useSyncExternalStore(subscribeLastReaderPath, readLastReaderPath, () => "/");
+  const readerPreferences = useSyncExternalStore(subscribeReaderPreferences, readerPreferencesSnapshot, readerPreferencesServerSnapshot);
+
+  function updateReaderPreferences(next: ReaderPreferences) {
+    writeReaderPreferences(next);
+  }
 
   useEffect(() => {
     if (!supabase) return;
@@ -86,17 +91,25 @@ export function AISettingsPanel() {
 
   if (!supabase) return <ConfigHint />;
   if (!session) {
-    return <main className="min-h-[100dvh] bg-[var(--paper)] px-5 py-8 md:px-10 md:py-12"><div className="mx-auto max-w-2xl"><Link href="/" className="inline-flex items-center gap-2 text-sm font-medium text-[var(--muted)] transition hover:text-[var(--jade)]"><CaretLeft size={18} /> Về không gian đọc</Link><section className="mt-10 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6"><div className="flex items-center gap-3"><span className="grid size-10 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><Key size={20} /></span><div><h2 className="font-semibold">Đăng nhập để mở Settings</h2><p className="mt-1 text-sm text-[var(--muted)]">Đăng nhập ở trang đọc bằng email và mật khẩu, rồi quay lại đây.</p></div></div><Link href="/" className="mt-7 inline-flex rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white">Về trang đăng nhập</Link></section></div></main>;
+    return <main className="min-h-[100dvh] bg-[var(--paper)] px-5 py-8 md:px-10 md:py-12"><div className="mx-auto max-w-2xl"><Link href={readerHref} className="inline-flex items-center gap-2 text-sm font-medium text-[var(--muted)] transition hover:text-[var(--jade)]"><CaretLeft size={18} /> Về không gian đọc</Link><section className="mt-10 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6"><div className="flex items-center gap-3"><span className="grid size-10 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><Key size={20} /></span><div><h2 className="font-semibold">Đăng nhập để mở Settings</h2><p className="mt-1 text-sm text-[var(--muted)]">Đăng nhập ở trang đọc bằng email và mật khẩu, rồi quay lại đây.</p></div></div><Link href={readerHref} className="mt-7 inline-flex rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white">Về trang đăng nhập</Link></section></div></main>;
   }
 
   return (
     <main className="min-h-[100dvh] bg-[var(--paper)] px-5 py-8 md:px-10 md:py-12">
       <div className="mx-auto max-w-2xl">
-        <Link href="/" className="inline-flex items-center gap-2 text-sm font-medium text-[var(--muted)] transition hover:text-[var(--jade)]"><CaretLeft size={18} /> Về không gian đọc</Link>
-        <header className="mt-12"><p className="text-sm font-semibold text-[var(--jade)]">CÀI ĐẶT CÁ NHÂN</p><h1 className="mt-3 text-4xl font-semibold tracking-tight">AI dịch truyện</h1><p className="mt-4 max-w-xl text-[15px] leading-7 text-[var(--muted)]">Key và địa chỉ AI chỉ nằm trong Cloudflare Worker Secrets. Trang này không hiển thị, nhận hoặc lưu API key.</p></header>
+        <Link href={readerHref} className="inline-flex items-center gap-2 text-sm font-medium text-[var(--muted)] transition hover:text-[var(--jade)]"><CaretLeft size={18} /> Về không gian đọc</Link>
+        <header className="mt-12"><p className="text-sm font-semibold text-[var(--jade)]">CÀI ĐẶT CÁ NHÂN</p><h1 className="mt-3 text-4xl font-semibold tracking-tight">Không gian đọc</h1><p className="mt-4 max-w-xl text-[15px] leading-7 text-[var(--muted)]">Tùy chỉnh cách hiển thị truyện trên thiết bị này và chọn model dịch từ provider.</p></header>
+
+        <section className="mt-10 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6 md:p-8">
+          <div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><TextAa size={21} weight="bold" /></span><div><h2 className="font-semibold">Chữ trong trang đọc</h2><p className="mt-1 text-sm leading-6 text-[var(--muted)]">Lựa chọn được lưu riêng trên thiết bị này.</p></div></div>
+          <div className="mt-8 flex items-center justify-between"><label htmlFor="reader-font-size" className="text-sm font-medium">Cỡ chữ</label><output htmlFor="reader-font-size" className="text-sm font-semibold text-[var(--jade)]">{readerPreferences.fontSize}px</output></div>
+          <div className="mt-4 grid grid-cols-[2.75rem_1fr_2.75rem] items-center gap-3"><button type="button" aria-label="Giảm cỡ chữ" disabled={readerPreferences.fontSize <= 16} onClick={() => updateReaderPreferences({ ...readerPreferences, fontSize: readerPreferences.fontSize - 1 })} className="grid size-11 place-items-center rounded-xl border border-[var(--line)] text-[var(--muted)] transition hover:border-[var(--jade)] hover:text-[var(--jade)] active:scale-[.97] disabled:opacity-35"><Minus size={17} weight="bold" /></button><input id="reader-font-size" type="range" min="16" max="28" step="1" value={readerPreferences.fontSize} onChange={(event) => updateReaderPreferences({ ...readerPreferences, fontSize: Number(event.target.value) })} className="w-full accent-[var(--jade)]" /><button type="button" aria-label="Tăng cỡ chữ" disabled={readerPreferences.fontSize >= 28} onClick={() => updateReaderPreferences({ ...readerPreferences, fontSize: readerPreferences.fontSize + 1 })} className="grid size-11 place-items-center rounded-xl border border-[var(--line)] text-[var(--muted)] transition hover:border-[var(--jade)] hover:text-[var(--jade)] active:scale-[.97] disabled:opacity-35"><Plus size={17} weight="bold" /></button></div>
+          <div className="mt-8"><p className="text-sm font-medium">Kiểu chữ</p><div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">{readerFontOptions.map((option) => <button key={option.id} type="button" onClick={() => updateReaderPreferences({ ...readerPreferences, font: option.id })} className={`rounded-xl border px-3 py-3 text-sm transition active:scale-[.98] ${readerPreferences.font === option.id ? "border-[var(--jade)] bg-[var(--jade-soft)] text-[var(--jade)]" : "border-[var(--line)] text-[var(--muted)] hover:border-[var(--jade)]"}`} style={{ fontFamily: option.stack }}>{option.label}</button>)}</div></div>
+          <p className="mt-7 rounded-xl bg-[var(--jade-soft)] px-5 py-4 leading-8 text-[var(--ink)]" style={{ fontFamily: readerFontStack(readerPreferences.font), fontSize: `${readerPreferences.fontSize}px` }}>Gió đêm lướt qua biển mây, ánh kiếm soi sáng con đường trường sinh.</p>
+        </section>
 
         {!supabase ? <ConfigHint /> : (
-          <section className="mt-10 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6 md:p-8"><div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><Sparkle size={20} weight="fill" /></span><div><h2 className="font-semibold">Provider trong Worker</h2><p className="mt-1 text-sm leading-6 text-[var(--muted)]">{settings?.configured ? "Worker đã đồng bộ model từ provider." : "Chưa có model cache. Worker sẽ đồng bộ ở lần cron 5 phút kế tiếp."}</p></div></div>{settings?.configured && <><label className="mt-8 block text-sm font-medium">Model</label><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loading} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 outline-none focus:border-[var(--jade)] focus:ring-2 focus:ring-[var(--jade-soft)]"><option value="">Chọn model từ provider</option>{models.map((item) => <option value={item} key={item}>{item}</option>)}</select><p className="mt-2 text-xs leading-5 text-[var(--muted)]">Danh sách được Worker đồng bộ từ endpoint <code>/models</code>; base URL không đi qua Vercel hay trình duyệt.</p><button onClick={saveModel} disabled={!model || loading} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50">{loading && <CircleNotch className="animate-spin" size={16} />} Lưu model</button></>}{notice && <p className="mt-6 flex items-start gap-2 rounded-xl bg-[var(--jade-soft)] px-4 py-3 text-sm leading-6 text-[var(--jade)]">{notice.includes("lỗi") ? <WarningCircle size={19} className="mt-0.5 shrink-0" /> : <CheckCircle size={19} className="mt-0.5 shrink-0" weight="fill" />}{notice}</p>}</section>
+          <section className="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6 md:p-8"><div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><Sparkle size={20} weight="fill" /></span><div><h2 className="font-semibold">Provider trong Worker</h2><p className="mt-1 text-sm leading-6 text-[var(--muted)]">{settings?.configured ? "Worker đã đồng bộ model từ provider." : "Chưa có model cache. Worker sẽ đồng bộ ở lần cron 5 phút kế tiếp."}</p></div></div>{settings?.configured && <><label className="mt-8 block text-sm font-medium">Model</label><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loading} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 outline-none focus:border-[var(--jade)] focus:ring-2 focus:ring-[var(--jade-soft)]"><option value="">Chọn model từ provider</option>{models.map((item) => <option value={item} key={item}>{item}</option>)}</select><p className="mt-2 text-xs leading-5 text-[var(--muted)]">Danh sách được Worker đồng bộ từ endpoint <code>/models</code>; base URL không đi qua Vercel hay trình duyệt.</p><button onClick={saveModel} disabled={!model || loading} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white active:scale-[.98] disabled:opacity-50">{loading && <CircleNotch className="animate-spin" size={16} />} Lưu model</button></>}{notice && <p className="mt-6 flex items-start gap-2 rounded-xl bg-[var(--jade-soft)] px-4 py-3 text-sm leading-6 text-[var(--jade)]">{notice.includes("lỗi") ? <WarningCircle size={19} className="mt-0.5 shrink-0" /> : <CheckCircle size={19} className="mt-0.5 shrink-0" weight="fill" />}{notice}</p>}</section>
         )}
       </div>
     </main>
