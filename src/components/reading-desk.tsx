@@ -1,8 +1,106 @@
 "use client";
-/* eslint-disable react-hooks/set-state-in-effect */
+
 import { ArrowLeft, ArrowRight, GearSix, List, X } from "@phosphor-icons/react";
 import { createClient, type Session } from "@supabase/supabase-js";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
-type C={id:string;external_id:string;chapter_number:number|null;title:string;source_text:string|null;translated_text:string|null};
-export function ReadingDesk(){const s=useMemo(()=>{const u=process.env.NEXT_PUBLIC_SUPABASE_URL,k=process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY??process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;return u&&k?createClient(u,k):null},[]);const[session,setSession]=useState<Session|null>(null),[book,setBook]=useState<string|null>(null),[cs,setCs]=useState<C[]>([]),[id,setId]=useState<string|null>(null),[menu,setMenu]=useState(false),[busy,setBusy]=useState(false);useEffect(()=>{if(!s)return;void s.auth.getSession().then(x=>setSession(x.data.session))},[s]);useEffect(()=>{if(!s||!session)return;void s.from("books").select("id").order("created_at").limit(1).single().then(x=>setBook(x.data?.id??null))},[s,session]);const load=async()=>{if(!s||!book)return;const x=await s.from("chapters").select("id,external_id,chapter_number,title,source_text,translated_text").eq("book_id",book).order("chapter_number");setCs((x.data??[])as C[]);setId(v=>v??x.data?.[0]?.id??null)};useEffect(()=>{void load()},[book]);const i=cs.findIndex(c=>c.id===id),c=cs[i]??cs[0],h=()=>({authorization:`Bearer ${session?.access_token??""}`,"content-type":"application/json"});useEffect(()=>{if(!c)return;const t=cs.slice(i,i+3).filter(x=>x.source_text&&!x.translated_text);void Promise.all(t.map(x=>fetch(`/api/chapters/${x.id}/translate`,{method:"POST",headers:h(),body:"{}"}))).then(()=>setTimeout(load,800))},[id,cs.length]);const tr=async(force=false)=>{if(!c)return;setBusy(true);await fetch(`/api/chapters/${c.id}/translate`,{method:"POST",headers:h(),body:JSON.stringify({force})});await load();setBusy(false)};if(!session)return <main className="grid min-h-[100dvh] place-items-center bg-[#0b0e0d] text-stone-300">Đăng nhập để đọc truyện.</main>;return <main className="min-h-[100dvh] bg-[#0b0e0d] text-stone-100"><header className="fixed inset-x-0 top-0 z-10 flex h-16 items-center justify-between border-b border-white/10 bg-[#0b0e0d]/90 px-5 backdrop-blur"><button onClick={()=>setMenu(true)} className="grid size-10 place-items-center rounded-full border border-white/10"><List size={20}/></button><span className="text-sm text-stone-500">Tàng Thư Các</span><Link href="/settings" className="grid size-10 place-items-center rounded-full border border-white/10"><GearSix size={19}/></Link></header>{c&&<section className="mx-auto max-w-3xl px-6 pb-24 pt-28"><div className="mb-14 text-center"><p className="text-xs tracking-[.25em] text-emerald-300">CHƯƠNG {c.chapter_number}</p><h1 className="mt-4 text-3xl font-semibold md:text-5xl">{c.title.replace(/^.*?第\s*\d+\s*章\s*/,"")}</h1></div><article className="whitespace-pre-line text-[19px] leading-[2] text-stone-200 md:text-[21px]">{c.translated_text??c.source_text}</article><nav className="mt-16 grid grid-cols-2 gap-3"><button disabled={i<=0} onClick={()=>setId(cs[i-1].id)} className="flex items-center gap-2 rounded-xl border border-white/10 p-4 disabled:opacity-30"><ArrowLeft/>Trước</button><button disabled={i>=cs.length-1} onClick={()=>setId(cs[i+1].id)} className="flex items-center justify-end gap-2 rounded-xl border border-white/10 p-4 disabled:opacity-30">Sau<ArrowRight/></button></nav></section>}{menu&&<div className="fixed inset-0 z-20 bg-black/70"><aside className="ml-auto flex h-full w-full max-w-sm flex-col bg-[#121715] p-5"><div className="flex justify-between"><b>Mục lục</b><button onClick={()=>setMenu(false)}><X size={22}/></button></div><div className="mt-5 flex-1 overflow-auto">{cs.map(x=><button key={x.id} onClick={()=>{setId(x.id);setMenu(false)}} className={`block w-full rounded-lg p-3 text-left ${x.id===c?.id?"bg-emerald-300/15 text-emerald-100":"text-stone-400"}`}>{x.chapter_number} · {x.title}</button>)}</div><button disabled={busy} onClick={()=>void tr(Boolean(c?.translated_text))} className="rounded-xl bg-emerald-300 p-3 font-semibold text-[#09201a]">{busy?"Đang dịch…":c?.translated_text?"Dịch lại":"Dịch chương"}</button></aside></div>}</main>}
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
+
+type Book = { id: string; title: string; last_read_external_id: string | null };
+type Chapter = { id: string; external_id: string; chapter_number: number | null; title: string; source_text: string | null; translated_text: string | null };
+
+export function ReadingDesk() {
+  const supabase = useMemo(() => {
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    return url && key ? createClient(url, key) : null;
+  }, []);
+  const [session, setSession] = useState<Session | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [book, setBook] = useState<Book | null>(null);
+  const [chapters, setChapters] = useState<Chapter[]>([]);
+  const [chapterId, setChapterId] = useState<string | null>(null);
+  const [menu, setMenu] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [notice, setNotice] = useState<string | null>(null);
+  const autoKey = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!supabase) return;
+    void supabase.auth.getSession().then(({ data }) => { setSession(data.session); setAuthReady(true); });
+    const { data } = supabase.auth.onAuthStateChange((_, next) => { setSession(next); setAuthReady(true); });
+    return () => data.subscription.unsubscribe();
+  }, [supabase]);
+
+  const loadChapters = useCallback(async (target: Book, preserve = true) => {
+    if (!supabase) return;
+    setLoading(true);
+    const { data, error } = await supabase.from("chapters").select("id,external_id,chapter_number,title,source_text,translated_text").eq("book_id", target.id).order("chapter_number");
+    if (error) setNotice(error.message);
+    const next = (data ?? []) as Chapter[];
+    setChapters(next);
+    setChapterId((current) => preserve && current && next.some((chapter) => chapter.id === current) ? current : next.find((chapter) => chapter.external_id === target.last_read_external_id)?.id ?? next[0]?.id ?? null);
+    setLoading(false);
+  }, [supabase]);
+
+  useEffect(() => {
+    if (!supabase || !session) return;
+    void supabase.from("books").select("id,title,last_read_external_id").order("created_at").limit(1).single().then(({ data, error }) => {
+      if (error || !data) { setNotice(error?.message ?? "Không tìm thấy truyện."); setLoading(false); return; }
+      const selected = data as Book; setBook(selected); void loadChapters(selected, false);
+    });
+  }, [supabase, session, loadChapters]);
+
+  const currentIndex = chapters.findIndex((chapter) => chapter.id === chapterId);
+  const current = chapters[currentIndex] ?? chapters[0];
+  const headers = useCallback(() => ({ authorization: `Bearer ${session?.access_token ?? ""}`, "content-type": "application/json" }), [session]);
+
+  // Translation is keyed by the selected chapter; including refreshed chapter
+  // objects here would restart the same N..N+2 queue after every save.
+  /* eslint-disable react-hooks/exhaustive-deps */
+  useEffect(() => {
+    if (!current || !book || !supabase) return;
+    void supabase.from("books").update({ last_read_external_id: current.external_id, last_read_number: current.chapter_number }).eq("id", book.id);
+    const key = `${book.id}:${current.id}`;
+    if (autoKey.current === key) return;
+    autoKey.current = key;
+    const targets = chapters.slice(currentIndex, currentIndex + 3).filter((chapter) => chapter.source_text && !chapter.translated_text);
+    void (async () => {
+      for (const chapter of targets) {
+        const response = await fetch(`/api/chapters/${chapter.id}/translate`, { method: "POST", headers: headers(), body: "{}" });
+        if (!response.ok) { const payload = await response.json().catch(() => ({})); setNotice(payload.error ?? "Tự động dịch thất bại."); break; }
+      }
+      await loadChapters(book);
+    })();
+  }, [current?.id, book?.id]);
+  /* eslint-enable react-hooks/exhaustive-deps */
+
+  async function login() {
+    if (!supabase) return; setBusy(true); setNotice(null);
+    const { error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error) setNotice(error.message); setBusy(false);
+  }
+  async function translate(force: boolean) {
+    if (!current || !book) return; setBusy(true); setNotice(null);
+    const response = await fetch(`/api/chapters/${current.id}/translate`, { method: "POST", headers: headers(), body: JSON.stringify({ force }) });
+    const payload = await response.json().catch(() => ({}));
+    setNotice(response.ok ? payload.message : payload.error ?? "Không thể dịch chương.");
+    if (response.ok) await loadChapters(book); setBusy(false);
+  }
+
+  if (!authReady) return <ReaderSkeleton />;
+  if (!session) return <Login email={email} password={password} busy={busy} notice={notice} setEmail={setEmail} setPassword={setPassword} submit={login} />;
+  return <main className="min-h-[100dvh] bg-[#090c0b] text-stone-100 selection:bg-emerald-300/25">
+    <header className="fixed inset-x-0 top-0 z-10 flex h-16 items-center justify-between border-b border-white/8 bg-[#090c0b]/90 px-5 backdrop-blur-xl md:px-10"><button aria-label="Mở mục lục" onClick={() => setMenu(true)} className="grid size-10 place-items-center rounded-full border border-white/10 text-stone-300 transition hover:border-emerald-300/50 hover:text-emerald-200 active:scale-95"><List size={20}/></button><p className="max-w-[55vw] truncate text-sm text-stone-500">{book?.title}</p><Link aria-label="Cài đặt" href="/settings" className="grid size-10 place-items-center rounded-full border border-white/10 text-stone-300 transition hover:border-emerald-300/50"><GearSix size={19}/></Link></header>
+    {loading ? <ReaderSkeleton/> : current ? <section key={current.id} className="mx-auto max-w-3xl animate-[fadeIn_.25s_ease-out] px-6 pb-28 pt-28 md:px-10"><div className="mb-14 text-center"><p className="text-xs font-medium tracking-[.24em] text-emerald-300">CHƯƠNG {current.chapter_number}</p><h1 className="mt-4 text-3xl font-semibold tracking-tight text-stone-50 md:text-5xl">{cleanTitle(current.title)}</h1><p className="mt-4 text-sm text-stone-500">{current.translated_text ? "Bản dịch AI" : "Bản gốc · đang dịch"}</p></div><article className="whitespace-pre-line text-[19px] leading-[2] text-stone-200 md:text-[21px]">{current.translated_text ?? current.source_text}</article><nav className="mt-16 grid grid-cols-2 gap-3 border-t border-white/10 pt-7"><NavButton disabled={currentIndex <= 0} click={() => setChapterId(chapters[currentIndex - 1].id)}><ArrowLeft/> Chương trước</NavButton><NavButton right disabled={currentIndex >= chapters.length - 1} click={() => setChapterId(chapters[currentIndex + 1].id)}>Chương sau <ArrowRight/></NavButton></nav>{notice && <p className="mt-5 text-center text-sm text-amber-200">{notice}</p>}</section> : null}
+    {menu && <div className="fixed inset-0 z-20 bg-black/70 backdrop-blur-sm" onClick={() => setMenu(false)}><aside onClick={(event) => event.stopPropagation()} className="ml-auto flex h-full w-full max-w-sm flex-col border-l border-white/10 bg-[#111614] p-5 shadow-2xl"><div className="flex items-center justify-between"><b>Mục lục</b><button aria-label="Đóng" onClick={() => setMenu(false)}><X size={22}/></button></div><div className="mt-5 flex-1 space-y-1 overflow-y-auto">{chapters.map((chapter) => <button key={chapter.id} onClick={() => { setChapterId(chapter.id); setMenu(false); }} className={`block w-full rounded-xl p-3 text-left text-sm transition ${chapter.id === current?.id ? "bg-emerald-300/12 text-emerald-100" : "text-stone-400 hover:bg-white/5"}`}><span className="mr-2 text-xs text-stone-600">{chapter.chapter_number}</span>{cleanTitle(chapter.title)}<span className="float-right text-[10px]">{chapter.translated_text ? "Dịch" : "Gốc"}</span></button>)}</div><button disabled={busy || !current} onClick={() => void translate(Boolean(current?.translated_text))} className="mt-5 rounded-xl bg-emerald-300 px-4 py-3 text-sm font-semibold text-[#082019] transition hover:bg-emerald-200 disabled:opacity-50">{busy ? "Đang dịch…" : current?.translated_text ? "Dịch lại chương này" : "Dịch chương này"}</button></aside></div>}
+  </main>;
+}
+
+function Login({email,password,busy,notice,setEmail,setPassword,submit}:{email:string;password:string;busy:boolean;notice:string|null;setEmail:(value:string)=>void;setPassword:(value:string)=>void;submit:()=>void}) { return <main className="grid min-h-[100dvh] place-items-center bg-[#090c0b] px-5 text-stone-100"><section className="w-full max-w-md rounded-2xl border border-white/10 bg-[#111614] p-7"><h1 className="text-3xl font-semibold">Mở thư khố</h1><p className="mt-2 text-sm text-stone-500">Đăng nhập để tiếp tục đọc.</p><input value={email} onChange={(e)=>setEmail(e.target.value)} type="email" placeholder="Email" className="mt-7 w-full rounded-xl border border-white/10 bg-black/20 px-4 py-3 outline-none focus:border-emerald-300/50"/><input value={password} onChange={(e)=>setPassword(e.target.value)} type="password" placeholder="Mật khẩu" className="mt-3 w-full rounded-xl border border-white/10 bg-black/20 px-4 py-3 outline-none focus:border-emerald-300/50"/><button disabled={busy||!email||!password} onClick={submit} className="mt-4 w-full rounded-xl bg-emerald-300 p-3 font-semibold text-[#082019] disabled:opacity-50">{busy?"Đang đăng nhập…":"Đăng nhập"}</button>{notice&&<p className="mt-4 text-sm text-amber-200">{notice}</p>}</section></main> }
+function ReaderSkeleton(){return <main className="min-h-[100dvh] animate-pulse bg-[#090c0b] px-6 pt-32"><div className="mx-auto max-w-3xl"><div className="mx-auto h-3 w-28 rounded bg-white/8"/><div className="mx-auto mt-5 h-10 w-2/3 rounded bg-white/8"/><div className="mt-16 space-y-5">{Array.from({length:9},(_,i)=><div key={i} className="h-4 rounded bg-white/6" style={{width:`${82+(i%3)*7}%`}}/>)}</div></div></main>}
+function NavButton({disabled,click,right,children}:{disabled:boolean;click:()=>void;right?:boolean;children:ReactNode}){return <button disabled={disabled} onClick={click} className={`flex items-center gap-2 rounded-xl border border-white/10 p-4 text-sm text-stone-300 transition hover:bg-white/5 active:scale-[.98] disabled:opacity-25 ${right?"justify-end":""}`}>{children}</button>}
+function cleanTitle(value:string){return value.replace(/^.*?第\s*\d+\s*章\s*/,"").replace(/^第\s*\d+\s*章\s*/,"")}
