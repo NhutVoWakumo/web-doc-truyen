@@ -63,7 +63,7 @@ export function ReadingDesk() {
   /* eslint-disable react-hooks/exhaustive-deps */
   useEffect(() => {
     if (!current || !book || !supabase) return;
-    void supabase.from("books").update({ last_read_external_id: current.external_id, last_read_number: current.chapter_number }).eq("id", book.id);
+    void fetch(`/api/books/${book.id}/progress`, { method: "PUT", headers: headers(), body: JSON.stringify({ externalId: current.external_id, chapterNumber: current.chapter_number }) }).then(async (response) => { if (!response.ok) { const payload = await response.json().catch(() => ({})); setNotice(payload.error ?? "Không lưu được tiến độ đọc."); } });
     const key = `${book.id}:${current.id}`;
     if (autoKey.current === key) return;
     autoKey.current = key;
