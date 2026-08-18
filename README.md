@@ -30,6 +30,16 @@ npm run dev
 
 `vercel.json` đặt `0 22 * * *` theo UTC, tương đương 05:00 tại Việt Nam (UTC+7). Sau khi deploy, cấu hình scheduler của host gửi `CRON_SECRET` khi gọi cron endpoint.
 
+## Backfill bằng máy local
+
+Lệnh dưới đây tự đọc mục lục Piaotia để lấy chương mới nhất, bỏ qua chương đã có trong DB và retry từng chương lỗi. Chạy lại chính lệnh này bất kỳ lúc nào để tiếp tục phần còn thiếu hoặc lấy các chương mới.
+
+```bash
+bash scripts/backfill-piaotia.sh
+```
+
+Muốn giới hạn một phạm vi cụ thể thì truyền mốc đầu/cuối, ví dụ `bash scripts/backfill-piaotia.sh 3360 3370`.
+
 ## Getting Started
 
 First, run the development server:

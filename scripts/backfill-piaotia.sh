@@ -2,7 +2,9 @@
 set -uo pipefail
 
 from_chapter="${1:-3048}"
-to_chapter="${2:-3359}"
+# Không truyền mốc cuối => luôn đọc mục lục hiện tại để lấy chương mới nhất.
+# Có thể vẫn truyền mốc cuối khi muốn backfill một phạm vi cố định.
+to_chapter="${2:-}"
 max_attempts="${MAX_ATTEMPTS:-5}"
 log_file="${BACKFILL_LOG:-./piaotia-backfill.log}"
 book_id="${CRAWL_BOOK_ID:-$(sed -n 's/^CRAWL_BOOK_ID=//p' .env.local | tail -n 1)}"
@@ -10,6 +12,14 @@ book_id="${CRAWL_BOOK_ID:-$(sed -n 's/^CRAWL_BOOK_ID=//p' .env.local | tail -n 1
 if [[ -z "$book_id" ]]; then
   echo "Thiếu CRAWL_BOOK_ID." >&2
   exit 2
+fi
+if [[ -z "$to_chapter" ]]; then
+  to_chapter="$(node -e '
+const indexUrl="https://r.jina.ai/http://www.piaotia.com/html/15/15390/";
+fetch(indexUrl,{headers:{accept:"text/plain", "user-agent":"TangThuCac/1.0 personal reader"}})
+  .then(async response=>{if(!response.ok)throw new Error(`Mục lục Piaotia HTTP ${response.status}`);const text=await response.text();const numbers=[...text.matchAll(/第(\d+)章/g)].map(match=>Number(match[1])).filter(Number.isInteger);if(!numbers.length)throw new Error("Không đọc được số chương từ mục lục Piaotia.");process.stdout.write(String(Math.max(...numbers)))})
+  .catch(error=>{console.error(error.message);process.exit(1)})
+')" || exit 1
 fi
 if (( from_chapter > to_chapter )); then
   echo "Khoảng chương không hợp lệ: ${from_chapter}..${to_chapter}" >&2
