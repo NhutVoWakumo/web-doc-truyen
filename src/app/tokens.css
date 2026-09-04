@@ -1,6 +1,7 @@
 /* Hallmark · pre-emit critique: P5 H4 E4 S5 R5 V4
  * genre: atmospheric · macrostructure: Long Document · theme: Midnight · enrichment: none · nav: N9 · footer: none
  * audience: personal mobile reader · use: uninterrupted reading · tone: austere · axes: dark / grotesk-sans / amber
+ * contrast: pass (40–41) · slop: pass (42–49) · responsive: pass (34, 49–57)
  */
 :root {
   --reader-paper: oklch(14% 0.012 155);
@@ -17,6 +18,7 @@
   --reader-accent-soft: oklch(27% 0.045 155);
   --reader-warning: oklch(82% 0.12 82);
   --reader-danger: oklch(73% 0.14 25);
+  --reader-shadow-drawer: oklch(8% 0.008 155 / 0.34);
   --font-reader-ui: "Avenir Next", "Segoe UI", sans-serif;
   --font-reader-copy: "Iowan Old Style", "Baskerville", "Times New Roman", serif;
   --font-reader-mono: "SFMono-Regular", "Cascadia Code", monospace;
