@@ -31,15 +31,19 @@ Tên người, địa danh, tông môn, công pháp, pháp bảo, cảnh giới 
 Mẫu bắt buộc: 神尸 = Thần Thi; 无头神尸 = Vô Đầu Thần Thi; 尸神 = Thi Thần; 剑魂 = Kiếm Hồn; 神尊 = Thần Tôn; 魔宗 = Ma Tông; 丹田 = Đan Điền; 黄泉泥沼 = Hoàng Tuyền Nê Chiểu. "Thi thần không đầu" phải sửa thành "Vô Đầu Thần Thi".
 Giữ nhất quán ta, ngươi, hắn, nàng, bản tọa, vãn bối, tiền bối. Tránh câu bám chữ, đảo ngữ vô lý, lặp chủ ngữ, lạm dụng "tiến hành", "đối với", "cực kỳ", "mang theo", "một hồi" và viết hoa tùy tiện.
 Trước khi trả kết quả: đối chiếu để không sót đoạn, quét bỏ hoàn toàn chữ Hán hoặc ký tự rác, rà lại thuật ngữ, thứ tự Hán-Việt, xưng hô và mọi câu lủng củng.
-Chỉ trả bản dịch hoàn chỉnh, không bình luận, không Markdown và không lặp lại tiêu đề chương.`;
+Chỉ trả JSON hợp lệ, không Markdown hay bình luận: {"title":"tiêu đề Việt không kèm số chương","content":"bản dịch hoàn chỉnh"}.`;
 
 const hanzi = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 
-function validateTranslation(content: string, sourceText: string) {
-  if (hanzi.test(content)) throw new Error("AI còn để sót chữ Hán trong bản dịch. Bản nháp không được lưu.");
+function validateTranslation(title: string, content: string, sourceText: string) {
+  if (hanzi.test(title) || hanzi.test(content)) throw new Error("AI còn để sót chữ Hán trong bản dịch. Bản nháp không được lưu.");
   const sourceLength = sourceText.replace(/\s/g, "").length;
   const translationLength = content.replace(/\s/g, "").length;
   if (sourceLength >= 500 && translationLength < sourceLength * 0.35) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Bản nháp không được lưu.");
+}
+
+function cleanJson(value: string) {
+  return value.trim().replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/i, "");
 }
 
 const worker = {
@@ -139,10 +143,14 @@ async function processTranslationJob(env: Env, job: TranslationJob) {
   const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 3000, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: `Tiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${chapter.source_text}` }] }) });
   if (!ai.ok) throw new Error(`AI provider HTTP ${ai.status}.`);
   const payload = await ai.json() as { choices?: Array<{ message?: { content?: string } }> };
-  const translated = payload.choices?.[0]?.message?.content?.trim();
-  if (!translated) throw new Error("AI provider không trả bản dịch.");
-  validateTranslation(translated, chapter.source_text);
-  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translated_text: translated, translation_status: "ready" }) });
+  const raw = payload.choices?.[0]?.message?.content;
+  if (!raw) throw new Error("AI provider không trả bản dịch.");
+  const parsed = JSON.parse(cleanJson(raw)) as { title?: string; content?: string };
+  const translatedTitle = parsed.title?.trim();
+  const translated = parsed.content?.trim();
+  if (!translatedTitle || !translated) throw new Error("AI trả thiếu tiêu đề hoặc nội dung bản dịch.");
+  validateTranslation(translatedTitle, translated, chapter.source_text);
+  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ title: translatedTitle, translated_text: translated, translation_status: "ready" }) });
   await done(env, "translation_jobs", job.id);
 }
 
