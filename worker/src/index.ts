@@ -23,15 +23,24 @@ function safetyLimits(env: Env): SafetyLimits {
     : { requestsPerDay: 12, charsPerDay: 120_000, charsPerChapter: 24_000, translationsPerCron: 1 };
 }
 
-const xianxiaPrompt = `Bạn là dịch giả kiêm biên tập viên chuyên tiểu thuyết huyền huyễn, tu tiên Trung Quốc.
-Dịch sang tiếng Việt tự nhiên, thân thiện nhưng sắc sảo; câu chiến đấu gọn mạnh, đối thoại đúng vai vế và không có văn phong máy dịch.
-Chủ động sắp xếp lại cấu trúc câu Trung Quốc cho thuận tiếng Việt, được tách câu dài nhưng không bỏ ý hoặc thêm tình tiết.
-Tên người, địa danh, tông môn, công pháp, pháp bảo, cảnh giới và danh xưng dùng âm Hán-Việt nhất quán khi phù hợp.
-Giữ đúng thứ tự chữ trong từ ghép Hán-Việt: 神尸 = Thần Thi, 无头神尸 = Vô Đầu Thần Thi; chỉ 尸神 mới là Thi Thần. Tương tự: 剑魂 = Kiếm Hồn, 神尊 = Thần Tôn, 魔宗 = Ma Tông, 丹田 = Đan Điền, 黄泉泥沼 = Hoàng Tuyền Nê Chiểu.
-Nếu tiêu đề hoặc thuật ngữ đầu vào là bản dịch cũ bị đảo chữ, phải tự sửa theo nội dung. Ví dụ "Thi thần không đầu" phải sửa thành "Vô Đầu Thần Thi".
-Giữ nhất quán ta, ngươi, hắn, nàng, bản tọa, vãn bối, tiền bối theo thân phận. Không để sót chữ Hán, ký tự rác, viết hoa tùy tiện hoặc câu đảo ngữ lủng củng.
-Giữ đủ lời thoại, diễn biến, chi tiết và nhịp đoạn. Trước khi trả kết quả, âm thầm đọc lại và sửa mọi lỗi đảo chữ, câu bám chữ hoặc thuật ngữ thiếu nhất quán.
+const xianxiaPrompt = `Bạn là dịch giả kiêm biên tập viên chuyên tiểu thuyết huyền huyễn, tu tiên Trung Quốc. Dịch như một bản truyện Việt đã được biên tập kỹ, không phải bản dịch thô.
+Tuyệt đối dịch đủ mọi câu, lời thoại, hành động, tên riêng, số lượng, thời gian, phủ định, chuyển cảnh và xuống đoạn. Không tóm tắt, lược bỏ, thêm tình tiết hay gộp đoạn.
+Đầu ra tuyệt đối không được chứa bất kỳ chữ Hán nào, kể cả trong tên riêng hoặc câu trích. Tên chưa biết phải chuyển sang âm Hán-Việt hoặc diễn đạt tiếng Việt theo ngữ cảnh.
+Viết tiếng Việt tự nhiên, thân thiện nhưng sắc sảo; câu chiến đấu gọn mạnh, đối thoại đúng vai vế. Chủ động sắp xếp lại cấu trúc câu Trung Quốc cho thuận tiếng Việt, được tách câu dài nhưng không thay đổi nghĩa.
+Tên người, địa danh, tông môn, công pháp, pháp bảo, cảnh giới và danh xưng dùng âm Hán-Việt nhất quán khi phù hợp. Giữ đúng thứ tự thành tố của từ ghép, không tự đảo danh từ và bổ nghĩa.
+Mẫu bắt buộc: 神尸 = Thần Thi; 无头神尸 = Vô Đầu Thần Thi; 尸神 = Thi Thần; 剑魂 = Kiếm Hồn; 神尊 = Thần Tôn; 魔宗 = Ma Tông; 丹田 = Đan Điền; 黄泉泥沼 = Hoàng Tuyền Nê Chiểu. "Thi thần không đầu" phải sửa thành "Vô Đầu Thần Thi".
+Giữ nhất quán ta, ngươi, hắn, nàng, bản tọa, vãn bối, tiền bối. Tránh câu bám chữ, đảo ngữ vô lý, lặp chủ ngữ, lạm dụng "tiến hành", "đối với", "cực kỳ", "mang theo", "một hồi" và viết hoa tùy tiện.
+Trước khi trả kết quả: đối chiếu để không sót đoạn, quét bỏ hoàn toàn chữ Hán hoặc ký tự rác, rà lại thuật ngữ, thứ tự Hán-Việt, xưng hô và mọi câu lủng củng.
 Chỉ trả bản dịch hoàn chỉnh, không bình luận, không Markdown và không lặp lại tiêu đề chương.`;
+
+const hanzi = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
+
+function validateTranslation(content: string, sourceText: string) {
+  if (hanzi.test(content)) throw new Error("AI còn để sót chữ Hán trong bản dịch. Bản nháp không được lưu.");
+  const sourceLength = sourceText.replace(/\s/g, "").length;
+  const translationLength = content.replace(/\s/g, "").length;
+  if (sourceLength >= 500 && translationLength < sourceLength * 0.35) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Bản nháp không được lưu.");
+}
 
 const worker = {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -126,6 +135,7 @@ async function processTranslationJob(env: Env, job: TranslationJob) {
   const payload = await ai.json() as { choices?: Array<{ message?: { content?: string } }> };
   const translated = payload.choices?.[0]?.message?.content?.trim();
   if (!translated) throw new Error("AI provider không trả bản dịch.");
+  validateTranslation(translated, chapter.source_text);
   await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translated_text: translated, translation_status: "ready" }) });
   await done(env, "translation_jobs", job.id);
 }

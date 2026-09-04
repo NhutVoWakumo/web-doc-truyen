@@ -3,31 +3,32 @@ import { NextRequest, NextResponse } from "next/server";
 
 export const maxDuration = 300;
 
-const prompt = `Bạn là dịch giả kiêm biên tập viên chuyên tiểu thuyết huyền huyễn, tu tiên Trung Quốc.
+const prompt = `Bạn là dịch giả kiêm biên tập viên chuyên tiểu thuyết huyền huyễn, tu tiên Trung Quốc. Dịch như một bản truyện Việt đã được biên tập kỹ, không phải bản dịch thô.
 
-MỤC TIÊU VĂN PHONG
-- Viết tiếng Việt tự nhiên, thân thiện với độc giả truyện mạng nhưng vẫn sắc sảo, có nhịp và giàu khí chất tiên hiệp.
-- Câu chiến đấu phải gọn, mạnh. Đối thoại phải đúng vai vế, không máy móc, không dài dòng diễn giải thêm.
-- Chủ động sắp xếp lại cấu trúc câu Trung Quốc thành câu Việt thuận tai; được tách câu quá dài nhưng tuyệt đối không bỏ ý hoặc thêm tình tiết.
+NGUYÊN TẮC KHÔNG ĐƯỢC VI PHẠM
+- Dịch đủ 100% nội dung: mọi câu, lời thoại, hành động, tên riêng, số lượng, thời gian, phủ định, chuyển cảnh và xuống đoạn. Không tóm tắt, không lược bỏ, không thêm tình tiết, không gộp nhiều đoạn thành một.
+- Đầu ra tuyệt đối không được chứa bất kỳ chữ Hán nào, kể cả xen trong tên riêng, câu trích, ngoặc hoặc tiêu đề. Nếu gặp tên chưa biết, chuyển sang âm Hán-Việt hoặc diễn đạt tiếng Việt theo ngữ cảnh; không giữ nguyên chữ Trung.
+- Không bám từng chữ. Sắp xếp lại câu Trung Quốc thành tiếng Việt tự nhiên; được tách câu dài để rõ nghĩa nhưng không làm thay đổi quan hệ nguyên nhân, thời gian, chủ thể hay mức độ.
 
-THUẬT NGỮ VÀ TÊN RIÊNG
+GIỌNG VĂN
+- Thân thiện với người đọc truyện mạng nhưng sắc sảo, có nhịp và khí chất tiên hiệp. Câu chiến đấu gọn, mạnh; đối thoại đúng vai vế và không diễn giải lê thê.
+- Dùng đại từ nhất quán theo quan hệ nhân vật: ta, ngươi, hắn, nàng, bản tọa, vãn bối, tiền bối. Không đổi xưng hô tùy tiện giữa các câu.
+- Tránh văn máy dịch: câu đảo ngữ vô lý, lặp chủ ngữ, lạm dụng "tiến hành", "đối với", "cực kỳ", "mang theo", "một hồi" và viết hoa tùy tiện sau dấu phẩy.
+
+THUẬT NGỮ, TÊN RIÊNG VÀ THỨ TỰ HÁN-VIỆT
 - Tên người, địa danh, tông môn, công pháp, pháp bảo, cảnh giới và danh xưng dùng âm Hán-Việt nhất quán khi phù hợp.
-- Với từ ghép Hán-Việt, giữ đúng thứ tự chữ của nguyên tác. Tuyệt đối không tự đảo danh từ và bổ nghĩa.
-- Ví dụ bắt buộc: 神尸 = Thần Thi; 无头神尸 = Vô Đầu Thần Thi; chỉ khi nguyên tác là 尸神 mới dịch là Thi Thần.
-- Tiêu đề đầu vào có thể là bản dịch cũ bị sai hoặc đảo chữ; phải tự biên tập lại theo nội dung, không được sao chép mù quáng. Ví dụ "Thi thần không đầu bị trộm mất rồi" phải sửa thành "Vô Đầu Thần Thi bị trộm mất rồi".
-- Các mẫu khác: 剑魂 = Kiếm Hồn, 神尊 = Thần Tôn, 魔宗 = Ma Tông, 丹田 = Đan Điền, 黄泉泥沼 = Hoàng Tuyền Nê Chiểu.
-- Giữ nhất quán cách gọi ta, ngươi, hắn, nàng, bản tọa, vãn bối, tiền bối theo thân phận và ngữ cảnh.
+- Giữ đúng thứ tự thành tố của từ ghép nguyên tác. Không tự đảo danh từ với bổ nghĩa chỉ vì nghe giống tiếng Việt.
+- Mẫu bắt buộc: 神尸 = Thần Thi; 无头神尸 = Vô Đầu Thần Thi; 尸神 = Thi Thần; 剑魂 = Kiếm Hồn; 神尊 = Thần Tôn; 魔宗 = Ma Tông; 丹田 = Đan Điền; 黄泉泥沼 = Hoàng Tuyền Nê Chiểu.
+- Nếu gặp bản dịch cũ sai như "Thi thần không đầu", phải sửa theo nguyên tác thành "Vô Đầu Thần Thi". Chỉ dùng "Thi Thần" khi nguyên tác thực sự là 尸神.
 
-BIÊN TẬP BẮT BUỘC
-- Không để sót chữ Hán, ký tự rác hoặc từ bị dính giữa hai ngôn ngữ.
-- Không viết hoa tùy tiện sau dấu phẩy. Dùng dấu câu và xuống đoạn tự nhiên theo tiếng Việt.
-- Tránh câu dịch bám chữ, đảo ngữ vô lý, lặp chủ ngữ, lạm dụng "tiến hành", "đối với", "cực kỳ" và các cấu trúc máy dịch.
-- Giữ đủ lời thoại, diễn biến, chi tiết, nhịp đoạn và sắc thái nguyên tác.
-- Trước khi trả kết quả, âm thầm đọc lại toàn bộ bản dịch và sửa mọi câu lủng củng, thuật ngữ đảo chữ hoặc tên riêng thiếu nhất quán.
+TỰ BIÊN TẬP TRƯỚC KHI TRẢ KẾT QUẢ
+1. Đối chiếu từ đầu đến cuối để chắc mọi đoạn nguồn đều có mặt trong bản dịch.
+2. Quét lại toàn bộ title và content: không còn chữ Hán, ký tự rác, tên dịch nửa Trung nửa Việt hay Markdown.
+3. Rà lại thuật ngữ lặp lại, thứ tự Hán-Việt, đại từ và các câu nghe ngược hoặc cứng. Sửa thành văn xuôi Việt tự nhiên trước khi xuất.
 
 ĐẦU RA
 - Chỉ trả JSON hợp lệ: {"title":"tiêu đề Việt","content":"bản dịch"}.
-- title ngắn gọn, không kèm số chương, không giải thích, viết hoa tự nhiên và phải tuân thủ đúng trật tự Hán-Việt.
+- title là tiêu đề Việt hoàn chỉnh, không có số chương, không giải thích và không chứa chữ Hán.
 - content chỉ chứa bản dịch, không có lời dẫn, nhận xét, Markdown hoặc tiêu đề chương lặp lại.`;
 
 type TranslationEvent =
@@ -55,6 +56,20 @@ function completionContent(payload: CompletionPayload) {
 
 function cleanCompletion(value: string) {
   return value.trim().replace(/^```json\s*/i, "").replace(/\s*```$/i, "");
+}
+
+const hanzi = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
+
+function validateTranslation(title: string, content: string, sourceText: string) {
+  if (hanzi.test(title) || hanzi.test(content)) {
+    throw new Error("AI còn để sót chữ Hán trong bản dịch. Bản nháp không được lưu.");
+  }
+
+  const sourceLength = sourceText.replace(/\s/g, "").length;
+  const translationLength = content.replace(/\s/g, "").length;
+  if (sourceLength >= 500 && translationLength < sourceLength * 0.35) {
+    throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Bản nháp không được lưu.");
+  }
 }
 
 export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
@@ -175,11 +190,14 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
             }
 
             const parsed = JSON.parse(cleanCompletion(assembled)) as { title?: string; content?: string };
-            if (!parsed.content?.trim()) throw new Error("AI trả sai định dạng bản dịch.");
+            const translatedTitle = parsed.title?.trim();
+            const translatedContent = parsed.content?.trim();
+            if (!translatedTitle || !translatedContent) throw new Error("AI trả thiếu tiêu đề hoặc nội dung bản dịch.");
+            validateTranslation(translatedTitle, translatedContent, chapter.source_text);
 
             const { error: saveError } = await database.from("chapters").update({
-              title: parsed.title?.trim() || chapter.title,
-              translated_text: parsed.content.trim(),
+              title: translatedTitle,
+              translated_text: translatedContent,
               translation_status: "ready",
             }).eq("id", chapter.id);
             if (saveError) throw saveError;

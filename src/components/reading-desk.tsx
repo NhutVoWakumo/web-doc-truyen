@@ -54,6 +54,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   const initialChapterNumberRef = useRef(initialChapterNumber);
   const autoKey = useRef<string | null>(null);
   const autoRunning = useRef(false);
+  const activeChapterRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     pathnameRef.current = pathname;
@@ -153,6 +154,19 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   const currentIndex = chapters.findIndex((chapter) => chapter.id === chapterId);
   const current = currentIndex >= 0 ? chapters[currentIndex] : null;
   const headers = useCallback(() => ({ authorization: `Bearer ${session?.access_token ?? ""}`, "content-type": "application/json" }), [session]);
+
+  useEffect(() => {
+    if (!menu || !current?.id) return;
+
+    const frame = window.requestAnimationFrame(() => {
+      activeChapterRef.current?.scrollIntoView({
+        block: "center",
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      });
+    });
+
+    return () => window.cancelAnimationFrame(frame);
+  }, [menu, current?.id]);
 
   const loadChapterDetail = useCallback(async (chapter: ChapterSummary, options: { force?: boolean; display?: boolean } = {}) => {
     if (!supabase || !session) return null;
@@ -374,20 +388,45 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
 
       {menu && (
         <div className="fixed inset-0 z-20 bg-black/70 backdrop-blur-sm" onClick={() => setMenu(false)}>
-          <aside onClick={(event) => event.stopPropagation()} className="ml-auto flex h-full w-full max-w-sm flex-col border-l border-white/10 bg-[#111614] p-5 shadow-2xl">
-            <div className="flex items-center justify-between"><b>Mục lục</b><button aria-label="Đóng" onClick={() => setMenu(false)} className="rounded-lg p-2 text-stone-400 transition hover:bg-white/5 hover:text-stone-100"><X size={22} /></button></div>
-            <div className="mt-5 flex-1 space-y-1 overflow-y-auto overscroll-contain">
-              {chapters.map((chapter) => (
-                <button key={chapter.id} onClick={() => openChapter(chapter)} className={`block w-full rounded-xl p-3 text-left text-sm transition active:scale-[.99] ${chapter.id === current?.id ? "bg-emerald-300/12 text-emerald-100" : "text-stone-400 hover:bg-white/5"}`}>
-                  <span className="mr-2 text-xs text-stone-600">{chapter.chapter_number}</span>
-                  {cleanTitle(chapter.title)}
-                  <span className="float-right text-[10px]">{chapter.translation_status === "ready" ? "Dịch" : chapter.translation_status === "translating" ? "Đang dịch" : "Gốc"}</span>
-                </button>
-              ))}
+          <aside onClick={(event) => event.stopPropagation()} className="ml-auto flex h-full w-full max-w-sm flex-col border-l border-white/10 bg-[#111614] shadow-2xl">
+            <div className="border-b border-white/8 px-5 pb-4 pt-5">
+              <div className="flex items-center justify-between"><div><h2 className="font-semibold text-stone-100">Mục lục</h2><p className="mt-1 text-xs text-stone-500">{chapters.length.toLocaleString("vi-VN")} chương</p></div><button aria-label="Đóng" onClick={() => setMenu(false)} className="rounded-lg p-2 text-stone-400 transition hover:bg-white/5 hover:text-stone-100 active:scale-95"><X size={22} /></button></div>
+              {current && <div className="mt-4 rounded-xl border border-emerald-300/20 bg-emerald-300/8 px-3 py-2 text-sm text-emerald-100"><span className="text-emerald-300">Đang đọc</span><span className="mx-2 text-emerald-100/35">/</span>Chương {current.chapter_number}</div>}
             </div>
-            <button disabled={busy || !current} onClick={() => void translate(current?.translation_status === "ready")} className="mt-5 rounded-xl bg-emerald-300 px-4 py-3 text-sm font-semibold text-[#082019] transition hover:bg-emerald-200 active:scale-[.99] disabled:opacity-50">
+            <div className="flex-1 overflow-y-auto overscroll-contain px-3 py-3">
+              <div className="space-y-1.5">
+                {chapters.map((chapter) => {
+                  const active = chapter.id === current?.id;
+                  const status = chapter.translation_status === "ready" ? "Đã dịch" : chapter.translation_status === "translating" ? "Đang dịch" : "Bản gốc";
+                  const statusStyle = chapter.translation_status === "ready"
+                    ? "bg-emerald-300/10 text-emerald-200"
+                    : chapter.translation_status === "translating"
+                      ? "bg-amber-200/10 text-amber-100"
+                      : "bg-white/5 text-stone-500";
+
+                  return (
+                    <button
+                      key={chapter.id}
+                      ref={active ? activeChapterRef : null}
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => openChapter(chapter)}
+                      className={`group grid w-full grid-cols-[3.75rem_minmax(0,1fr)] gap-3 rounded-xl border p-3 text-left transition duration-200 active:scale-[.99] ${active ? "border-emerald-300/35 bg-emerald-300/10 text-stone-50 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]" : "border-transparent text-stone-400 hover:border-white/8 hover:bg-white/[0.035]"}`}
+                    >
+                      <span className={`pt-0.5 text-xs font-medium tabular-nums ${active ? "text-emerald-200" : "text-stone-600 group-hover:text-stone-500"}`}>Chương {chapter.chapter_number}</span>
+                      <span className="min-w-0">
+                        <span className={`block truncate text-sm leading-5 ${active ? "font-medium" : ""}`}>{cleanTitle(chapter.title) || "Không có tiêu đề"}</span>
+                        <span className={`mt-1.5 inline-flex rounded-md px-1.5 py-0.5 text-[10px] font-medium ${statusStyle}`}>{status}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="border-t border-white/8 p-5">
+            <button disabled={busy || !current} onClick={() => void translate(current?.translation_status === "ready")} className="w-full rounded-xl bg-emerald-300 px-4 py-3 text-sm font-semibold text-[#082019] transition hover:bg-emerald-200 active:scale-[.99] disabled:opacity-50">
               {busy ? "Đang dịch…" : current?.translation_status === "ready" ? "Dịch lại chương này" : "Dịch chương này"}
             </button>
+            </div>
           </aside>
         </div>
       )}
