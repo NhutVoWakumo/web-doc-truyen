@@ -46,6 +46,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   const [contentLoading, setContentLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [prefetchCycle, setPrefetchCycle] = useState(0);
+  const [pageVisible, setPageVisible] = useState(true);
   const preferences = useSyncExternalStore(subscribeReaderPreferences, readerPreferencesSnapshot, readerPreferencesServerSnapshot);
   const chapterIdRef = useRef<string | null>(null);
   const pathnameRef = useRef(pathname);
@@ -80,6 +81,13 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   useEffect(() => {
     chapterIdRef.current = chapterId;
   }, [chapterId]);
+
+  useEffect(() => {
+    const syncVisibility = () => setPageVisible(document.visibilityState === "visible");
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => document.removeEventListener("visibilitychange", syncVisibility);
+  }, []);
 
   useEffect(() => {
     if (!supabase || !session) return;
@@ -188,17 +196,17 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
       setDetail(cached ?? null);
       setContentLoading(true);
     }
-    const { data, error } = await supabase
-      .from("chapters")
-      .select("id,external_id,chapter_number,title,translation_status,source_text,translated_text")
-      .eq("id", chapter.id)
-      .single();
+    const includeSource = chapter.translation_status !== "ready";
+    const response = includeSource
+      ? await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,source_text,translated_text").eq("id", chapter.id).single()
+      : await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,translated_text").eq("id", chapter.id).single();
+    const { data, error } = response;
     if (error || !data) {
       setNotice(error?.message ?? "Không tải được nội dung chương.");
       if (display && chapterIdRef.current === chapter.id) setContentLoading(false);
       return null;
     }
-    const next = data as ChapterDetail;
+    const next = { ...(data as unknown as ChapterDetail), source_text: includeSource ? (data as unknown as ChapterDetail).source_text ?? null : null };
     rememberChapterDetail(session.user.id, next);
     setChapters((items) => items.map((item) => item.id === next.id ? summaryFromDetail(next) : item));
     if (display && chapterIdRef.current === next.id) {
@@ -246,7 +254,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   }, [headers]);
 
   useEffect(() => {
-    if (!supabase || !session || currentIndex < 0 || !pendingChapterIds.length) return;
+    if (!supabase || !session || !pageVisible || currentIndex < 0 || !pendingChapterIds.length) return;
     let active = true;
     const check = async () => {
       const { data, error } = await supabase
@@ -271,12 +279,12 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
       }
     };
     void check();
-    const interval = window.setInterval(() => void check(), 10_000);
+    const interval = window.setInterval(() => void check(), preferences.dataSaver ? 45_000 : 15_000);
     return () => {
       active = false;
       window.clearInterval(interval);
     };
-  }, [current, currentIndex, loadChapterDetail, pendingChapterIds, pendingChapterKey, session, supabase]);
+  }, [current, currentIndex, loadChapterDetail, pageVisible, pendingChapterIds, pendingChapterKey, preferences.dataSaver, session, supabase]);
 
   useEffect(() => {
     if (!current || !book || !session || currentIndex < 0) return;
@@ -298,14 +306,17 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
               break;
             }
           }
-          await loadChapterDetail(chapter, { force: chapter.translation_status === "ready", display: chapter.id === chapterIdRef.current });
+          const isCurrent = chapter.id === chapterIdRef.current;
+          const isNext = chapter.id === chapters[currentIndex + 1]?.id;
+          const shouldCacheDetail = isCurrent || (chapter.translation_status === "ready" && (!preferences.dataSaver || isNext));
+          if (shouldCacheDetail) await loadChapterDetail(chapter, { force: chapter.translation_status === "ready", display: isCurrent });
         }
       } finally {
         autoRunning.current = false;
         setPrefetchCycle((cycle) => cycle + 1);
       }
     })();
-  }, [current, book, session, currentIndex, chapters, loadChapterDetail, requestTranslation, prefetchCycle]);
+  }, [current, book, session, currentIndex, chapters, loadChapterDetail, preferences.dataSaver, requestTranslation, prefetchCycle]);
 
   function openChapter(chapter: ChapterSummary) {
     if (!chapter.chapter_number) return;

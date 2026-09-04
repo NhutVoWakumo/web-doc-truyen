@@ -3,6 +3,7 @@ export type ReaderFont = "classic" | "palatino" | "baskerville" | "charter" | "m
 export type ReaderPreferences = {
   fontSize: number;
   font: ReaderFont;
+  dataSaver: boolean;
 };
 
 export const readerFontOptions: Array<{ id: ReaderFont; label: string; stack: string }> = [
@@ -13,7 +14,7 @@ export const readerFontOptions: Array<{ id: ReaderFont; label: string; stack: st
   { id: "modern", label: "Hiện đại", stack: "ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" },
 ];
 
-export const defaultReaderPreferences: ReaderPreferences = { fontSize: 20, font: "classic" };
+export const defaultReaderPreferences: ReaderPreferences = { fontSize: 20, font: "classic", dataSaver: true };
 
 const storageKey = "xian-reader:preferences:v1";
 let currentPreferences = defaultReaderPreferences;
@@ -25,7 +26,7 @@ export function readReaderPreferences(): ReaderPreferences {
     const stored = JSON.parse(window.localStorage.getItem(storageKey) ?? "null") as Partial<ReaderPreferences> | null;
     const font = readerFontOptions.some((option) => option.id === stored?.font) ? stored!.font! : defaultReaderPreferences.font;
     const fontSize = Math.min(28, Math.max(16, Number(stored?.fontSize) || defaultReaderPreferences.fontSize));
-    return { font, fontSize };
+    return { font, fontSize, dataSaver: stored?.dataSaver !== false };
   } catch {
     return defaultReaderPreferences;
   }

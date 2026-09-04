@@ -19,7 +19,7 @@ export type ChapterDetail = ChapterSummary & {
 };
 
 type ReaderCache = {
-  version: 1;
+  version: 2;
   userId: string;
   book: Book;
   chapters: ChapterSummary[];
@@ -34,6 +34,10 @@ const lastPathKey = "xian-reader:last-path";
 const maxCachedDetails = 6;
 
 function storageKey(userId: string) {
+  return `xian-reader:library:v2:${userId}`;
+}
+
+function legacyStorageKey(userId: string) {
   return `xian-reader:library:v1:${userId}`;
 }
 
@@ -66,10 +70,13 @@ export function readReaderCache(userId: string): ReaderCache | null {
   if (cached) return cached;
   if (typeof window === "undefined") return null;
   try {
-    const parsed = JSON.parse(window.sessionStorage.getItem(storageKey(userId)) ?? "null") as ReaderCache | null;
-    if (!parsed || parsed.version !== 1 || parsed.userId !== userId) return null;
-    memory.set(userId, parsed);
-    return parsed;
+    const persisted = window.localStorage.getItem(storageKey(userId));
+    const legacy = window.sessionStorage.getItem(legacyStorageKey(userId));
+    const parsed = JSON.parse(persisted ?? legacy ?? "null") as ReaderCache | (Omit<ReaderCache, "version"> & { version: 1 }) | null;
+    if (!parsed || parsed.userId !== userId || (parsed.version !== 1 && parsed.version !== 2)) return null;
+    const cache: ReaderCache = { ...parsed, version: 2 };
+    memory.set(userId, cache);
+    return cache;
   } catch {
     return null;
   }
@@ -79,7 +86,7 @@ function persist(cache: ReaderCache) {
   memory.set(cache.userId, cache);
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.setItem(storageKey(cache.userId), JSON.stringify(cache));
+    window.localStorage.setItem(storageKey(cache.userId), JSON.stringify(cache));
   } catch {
     // A private browsing quota should never prevent the reader from working.
   }
@@ -88,7 +95,7 @@ function persist(cache: ReaderCache) {
 export function rememberLibrary(userId: string, book: Book, chapters: ChapterSummary[], currentNumber: number | null) {
   const previous = readReaderCache(userId);
   const next: ReaderCache = {
-    version: 1,
+    version: 2,
     userId,
     book,
     chapters,

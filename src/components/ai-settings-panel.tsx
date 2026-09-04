@@ -1,6 +1,6 @@
 "use client";
 
-import { CheckCircle, CaretLeft, CircleNotch, Key, Minus, Plus, Sparkle, TextAa, WarningCircle } from "@phosphor-icons/react";
+import { BatteryLow, CheckCircle, CaretLeft, CircleNotch, Key, Minus, Plus, Sparkle, TextAa, WarningCircle } from "@phosphor-icons/react";
 import { type Session } from "@supabase/supabase-js";
 import Link from "next/link";
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
@@ -106,6 +106,10 @@ export function AISettingsPanel() {
           <div className="mt-4 grid grid-cols-[2.75rem_1fr_2.75rem] items-center gap-3"><button type="button" aria-label="Giảm cỡ chữ" disabled={readerPreferences.fontSize <= 16} onClick={() => updateReaderPreferences({ ...readerPreferences, fontSize: readerPreferences.fontSize - 1 })} className="grid size-11 place-items-center rounded-xl border border-[var(--line)] text-[var(--muted)] transition hover:border-[var(--jade)] hover:text-[var(--jade)] active:scale-[.97] disabled:opacity-35"><Minus size={17} weight="bold" /></button><input id="reader-font-size" type="range" min="16" max="28" step="1" value={readerPreferences.fontSize} onChange={(event) => updateReaderPreferences({ ...readerPreferences, fontSize: Number(event.target.value) })} className="w-full accent-[var(--jade)]" /><button type="button" aria-label="Tăng cỡ chữ" disabled={readerPreferences.fontSize >= 28} onClick={() => updateReaderPreferences({ ...readerPreferences, fontSize: readerPreferences.fontSize + 1 })} className="grid size-11 place-items-center rounded-xl border border-[var(--line)] text-[var(--muted)] transition hover:border-[var(--jade)] hover:text-[var(--jade)] active:scale-[.97] disabled:opacity-35"><Plus size={17} weight="bold" /></button></div>
           <div className="mt-8"><p className="text-sm font-medium">Kiểu chữ</p><div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">{readerFontOptions.map((option) => <button key={option.id} type="button" onClick={() => updateReaderPreferences({ ...readerPreferences, font: option.id })} className={`rounded-xl border px-3 py-3 text-sm transition active:scale-[.98] ${readerPreferences.font === option.id ? "border-[var(--jade)] bg-[var(--jade-soft)] text-[var(--jade)]" : "border-[var(--line)] text-[var(--muted)] hover:border-[var(--jade)]"}`} style={{ fontFamily: option.stack }}>{option.label}</button>)}</div></div>
           <p className="mt-7 rounded-xl bg-[var(--jade-soft)] px-5 py-4 leading-8 text-[var(--ink)]" style={{ fontFamily: readerFontStack(readerPreferences.font), fontSize: `${readerPreferences.fontSize}px` }}>Gió đêm lướt qua biển mây, ánh kiếm soi sáng con đường trường sinh.</p>
+          <label className="mt-8 flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--line)] p-4">
+            <input type="checkbox" checked={readerPreferences.dataSaver} onChange={(event) => updateReaderPreferences({ ...readerPreferences, dataSaver: event.target.checked })} className="mt-1 size-4 accent-[var(--jade)]" />
+            <span><span className="flex items-center gap-2 text-sm font-medium"><BatteryLow size={18} /> Tiết kiệm 5G & pin</span><span className="mt-1 block text-xs leading-5 text-[var(--muted)]">Giữ cache 6 chương trên máy, chỉ tải bản dịch khi đã có, cache trước tối đa 1 chương và poll chậm hơn. Khi app ở nền, mọi polling dừng lại.</span></span>
+          </label>
         </section>
 
         {!supabase ? <ConfigHint /> : (
