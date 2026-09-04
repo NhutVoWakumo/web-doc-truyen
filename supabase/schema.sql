@@ -105,8 +105,23 @@ create index if not exists crawl_jobs_claim_idx on public.crawl_jobs (status, ne
 create table if not exists public.app_settings (
   owner_id uuid primary key references auth.users(id) on delete cascade,
   ai_model text,
+  daily_request_limit integer not null default 12 check (daily_request_limit between 1 and 500),
+  daily_input_char_limit integer not null default 120000 check (daily_input_char_limit between 1000 and 5000000),
   updated_at timestamptz not null default now()
 );
+
+-- Existing installations created before the daily-budget controls need these
+-- fields too. Keep this migration re-runnable from the Supabase SQL editor.
+alter table public.app_settings add column if not exists daily_request_limit integer not null default 12;
+alter table public.app_settings add column if not exists daily_input_char_limit integer not null default 120000;
+do $$ begin
+  alter table public.app_settings add constraint app_settings_daily_request_limit_check check (daily_request_limit between 1 and 500);
+exception when duplicate_object then null;
+end $$;
+do $$ begin
+  alter table public.app_settings add constraint app_settings_daily_input_char_limit_check check (daily_input_char_limit between 1000 and 5000000);
+exception when duplicate_object then null;
+end $$;
 
 create table if not exists public.provider_models (
   id text primary key,

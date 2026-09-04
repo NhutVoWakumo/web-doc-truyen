@@ -9,7 +9,8 @@ import { readerFontOptions, readerFontStack, readerPreferencesServerSnapshot, re
 import { getSupabaseBrowserClient } from "@/lib/supabase-browser";
 import type { DeferredInstallPrompt } from "@/components/pwa-registration";
 
-type SettingsResponse = { configured: boolean; model: string | null; error?: string };
+type AIBudget = { requestsUsed: number; requestsLimit: number; sourceCharsUsed: number; sourceCharsLimit: number; remainingSourceChars: number; reached: boolean };
+type SettingsResponse = { configured: boolean; model: string | null; budget: AIBudget; error?: string };
 
 export function AISettingsPanel() {
   const supabase = useMemo(() => getSupabaseBrowserClient(), []);
@@ -18,6 +19,8 @@ export function AISettingsPanel() {
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [models, setModels] = useState<string[]>([]);
   const [model, setModel] = useState("");
+  const [dailyRequestLimit, setDailyRequestLimit] = useState(12);
+  const [dailyInputCharLimit, setDailyInputCharLimit] = useState(120_000);
   const [loading, setLoading] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<DeferredInstallPrompt | null>(() => typeof window === "undefined" ? null : window.__xianInstallPrompt ?? null);
   const [installed, setInstalled] = useState(() => typeof window !== "undefined" && (window.matchMedia("(display-mode: standalone)").matches || Boolean((navigator as Navigator & { standalone?: boolean }).standalone)));
@@ -76,6 +79,8 @@ export function AISettingsPanel() {
       if (!configResponse.ok) throw new Error(config.error ?? "Không thể tải AI Settings.");
       setSettings(config);
       setModel(config.model ?? "");
+      setDailyRequestLimit(config.budget.requestsLimit);
+      setDailyInputCharLimit(config.budget.sourceCharsLimit);
       if (!config.configured) return;
       const modelsResponse = await fetch("/api/settings/ai/models", { headers });
       const payload = await modelsResponse.json() as { models?: string[]; error?: string };
@@ -94,7 +99,7 @@ export function AISettingsPanel() {
     return () => window.clearTimeout(timer);
   }, [session]);
 
-  async function saveModel() {
+  async function saveAISettings() {
     if (!session || !model) return;
     setLoading(true);
     setNotice(null);
@@ -102,11 +107,12 @@ export function AISettingsPanel() {
       const response = await fetch("/api/settings/ai", {
         method: "PUT",
         headers: { "content-type": "application/json", authorization: `Bearer ${session.access_token}` },
-        body: JSON.stringify({ model }),
+        body: JSON.stringify({ model, dailyRequestLimit, dailyInputCharLimit }),
       });
       const payload = await response.json() as { error?: string };
       if (!response.ok) throw new Error(payload.error ?? "Không thể lưu model.");
-      setNotice("Đã lưu model. Các chương mới sẽ dùng lựa chọn này.");
+      await loadAISettings(session.access_token);
+      setNotice("Đã lưu model và ngân sách AI. Các chương mới sẽ dùng giới hạn này.");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Đã xảy ra lỗi.");
     } finally {
@@ -139,12 +145,29 @@ export function AISettingsPanel() {
 
         <section className="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6 md:p-8"><div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><DownloadSimple size={20} weight="bold" /></span><div><h2 className="font-semibold">Cài Tàng Thư Các</h2><p className="mt-1 text-sm leading-6 text-[var(--muted)]">Mở như một app riêng từ Home Screen, giữ app shell để vào lại nhanh hơn khi mạng yếu.</p></div></div>{installed ? <p className="mt-6 text-sm font-medium text-[var(--jade)]">Đã cài trên thiết bị này.</p> : installPrompt ? <button onClick={() => void installApp()} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white active:scale-[.98]"><DownloadSimple size={18} /> Cài lên màn hình chính</button> : <p className="mt-6 text-xs leading-5 text-[var(--muted)]">Trên iPhone/iPad: mở menu Chia sẻ của Safari, chọn “Thêm vào Màn hình chính”. Trên Chrome/Android, nút cài sẽ xuất hiện khi trình duyệt cho phép.</p>}</section>
 
-        {!supabase ? <ConfigHint /> : (
-          <section className="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6 md:p-8"><div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><Sparkle size={20} weight="fill" /></span><div><h2 className="font-semibold">Provider trong Worker</h2><p className="mt-1 text-sm leading-6 text-[var(--muted)]">{settings?.configured ? "Worker đã đồng bộ model từ provider." : "Chưa có model cache. Worker sẽ đồng bộ ở lần cron 5 phút kế tiếp."}</p></div></div>{settings?.configured && <><label className="mt-8 block text-sm font-medium">Model</label><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loading} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 outline-none focus:border-[var(--jade)] focus:ring-2 focus:ring-[var(--jade-soft)]"><option value="">Chọn model từ provider</option>{models.map((item) => <option value={item} key={item}>{item}</option>)}</select><p className="mt-2 text-xs leading-5 text-[var(--muted)]">Danh sách được Worker đồng bộ từ endpoint <code>/models</code>; base URL không đi qua Vercel hay trình duyệt.</p><button onClick={saveModel} disabled={!model || loading} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white active:scale-[.98] disabled:opacity-50">{loading && <CircleNotch className="animate-spin" size={16} />} Lưu model</button></>}{notice && <p className="mt-6 flex items-start gap-2 rounded-xl bg-[var(--jade-soft)] px-4 py-3 text-sm leading-6 text-[var(--jade)]">{notice.includes("lỗi") ? <WarningCircle size={19} className="mt-0.5 shrink-0" /> : <CheckCircle size={19} className="mt-0.5 shrink-0" weight="fill" />}{notice}</p>}</section>
-        )}
+        <section className="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6 md:p-8">
+          <div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><Sparkle size={20} weight="fill" /></span><div><h2 className="font-semibold">AI & ngân sách dịch</h2><p className="mt-1 text-sm leading-6 text-[var(--muted)]">{settings?.configured ? "Worker đã đồng bộ model từ provider." : "Chưa có model cache. Worker sẽ đồng bộ ở lần cron 5 phút kế tiếp."}</p></div></div>
+          {settings && <AIBudgetPanel budget={settings.budget} dailyRequestLimit={dailyRequestLimit} dailyInputCharLimit={dailyInputCharLimit} setDailyRequestLimit={setDailyRequestLimit} setDailyInputCharLimit={setDailyInputCharLimit} disabled={loading} />}
+          {settings?.configured && <><label className="mt-8 block text-sm font-medium">Model</label><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loading} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 outline-none focus:border-[var(--jade)] focus:ring-2 focus:ring-[var(--jade-soft)]"><option value="">Chọn model từ provider</option>{models.map((item) => <option value={item} key={item}>{item}</option>)}</select><p className="mt-2 text-xs leading-5 text-[var(--muted)]">Danh sách được Worker đồng bộ từ endpoint <code>/models</code>; base URL không đi qua Vercel hay trình duyệt.</p><button onClick={saveAISettings} disabled={!model || loading} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white active:scale-[.98] disabled:opacity-50">{loading && <CircleNotch className="animate-spin" size={16} />} Lưu cài đặt AI</button></>}
+          {notice && <p className="mt-6 flex items-start gap-2 rounded-xl bg-[var(--jade-soft)] px-4 py-3 text-sm leading-6 text-[var(--jade)]">{notice.includes("lỗi") ? <WarningCircle size={19} className="mt-0.5 shrink-0" /> : <CheckCircle size={19} className="mt-0.5 shrink-0" weight="fill" />}{notice}</p>}
+        </section>
       </div>
     </main>
   );
+}
+
+function AIBudgetPanel({ budget, dailyRequestLimit, dailyInputCharLimit, setDailyRequestLimit, setDailyInputCharLimit, disabled }: { budget: AIBudget; dailyRequestLimit: number; dailyInputCharLimit: number; setDailyRequestLimit: (value: number) => void; setDailyInputCharLimit: (value: number) => void; disabled: boolean }) {
+  const usagePercent = Math.min(100, Math.max((budget.sourceCharsUsed / Math.max(budget.sourceCharsLimit, 1)) * 100, (budget.requestsUsed / Math.max(budget.requestsLimit, 1)) * 100));
+  const nearLimit = usagePercent >= 80;
+  const number = (value: number) => value.toLocaleString("vi-VN");
+  return <div className={`mt-7 rounded-2xl border p-4 ${budget.reached ? "border-amber-500/40 bg-amber-500/10" : "border-[var(--line)] bg-[var(--paper)]"}`}>
+    <div className="flex items-center justify-between gap-4"><p className="text-sm font-semibold">Ngân sách AI hôm nay</p><span className={`text-xs font-semibold ${budget.reached ? "text-amber-500" : "text-[var(--muted)]"}`}>{budget.reached ? "Đã chạm giới hạn" : `${Math.round(usagePercent)}% đã dùng`}</span></div>
+    <div className="mt-3 h-2 overflow-hidden rounded-full bg-[var(--line)]"><div className={`h-full rounded-full transition-[width] duration-500 ${budget.reached ? "bg-amber-500" : nearLimit ? "bg-amber-400" : "bg-[var(--jade)]"}`} style={{ width: `${usagePercent}%` }} /></div>
+    <div className="mt-4 grid gap-2 text-sm sm:grid-cols-2"><p><span className="text-[var(--muted)]">Lượt dịch</span><br /><strong>{number(budget.requestsUsed)} / {number(budget.requestsLimit)}</strong></p><p><span className="text-[var(--muted)]">Ký tự nguồn ước tính</span><br /><strong>{number(budget.sourceCharsUsed)} / {number(budget.sourceCharsLimit)}</strong></p></div>
+    {budget.reached && <p className="mt-4 flex gap-2 text-xs leading-5 text-amber-600 dark:text-amber-400"><WarningCircle size={16} className="mt-0.5 shrink-0" /> Dịch mới sẽ tự xếp sang ngày mai. Bạn có thể tăng giới hạn bên dưới nếu chủ động muốn tiếp tục.</p>}
+    <div className="mt-5 grid gap-4 sm:grid-cols-2"><label className="text-sm font-medium">Lượt dịch/ngày<input aria-label="Lượt dịch mỗi ngày" type="number" min="1" max="500" step="1" value={dailyRequestLimit} disabled={disabled} onChange={(event) => setDailyRequestLimit(Number(event.target.value))} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-3 py-2.5 font-normal outline-none focus:border-[var(--jade)]" /></label><label className="text-sm font-medium">Ngân sách ký tự/ngày<input aria-label="Ngân sách ký tự mỗi ngày" type="number" min="1000" max="5000000" step="1000" value={dailyInputCharLimit} disabled={disabled} onChange={(event) => setDailyInputCharLimit(Number(event.target.value))} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-3 py-2.5 font-normal outline-none focus:border-[var(--jade)]" /></label></div>
+    <p className="mt-3 text-xs leading-5 text-[var(--muted)]">Đây là số ký tự nguồn ước tính để khóa chi phí trước khi gọi AI, không phải số token billing chính xác của provider. Giới hạn được Worker kiểm tra lại trước mỗi lần dịch.</p>
+  </div>;
 }
 
 function ConfigHint() {
