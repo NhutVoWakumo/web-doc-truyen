@@ -1,0 +1,43 @@
+/* Hallmark · pre-emit critique: P5 H4 E4 S5 R5 V4
+ * genre: atmospheric · macrostructure: Long Document · theme: Midnight · enrichment: none · nav: N9 · footer: none
+ * audience: personal mobile reader · use: uninterrupted reading · tone: austere · axes: dark / grotesk-sans / amber
+ */
+:root {
+  --reader-paper: oklch(14% 0.012 155);
+  --reader-paper-raised: oklch(17% 0.014 155);
+  --reader-paper-overlay: oklch(12% 0.012 155 / 0.82);
+  --reader-rule: oklch(31% 0.014 155);
+  --reader-rule-strong: oklch(43% 0.018 155);
+  --reader-ink: oklch(94% 0.01 100);
+  --reader-copy: oklch(88% 0.012 100);
+  --reader-muted: oklch(69% 0.014 155);
+  --reader-faint: oklch(49% 0.014 155);
+  --reader-accent: oklch(80% 0.13 155);
+  --reader-accent-ink: oklch(18% 0.03 155);
+  --reader-accent-soft: oklch(27% 0.045 155);
+  --reader-warning: oklch(82% 0.12 82);
+  --reader-danger: oklch(73% 0.14 25);
+  --font-reader-ui: "Avenir Next", "Segoe UI", sans-serif;
+  --font-reader-copy: "Iowan Old Style", "Baskerville", "Times New Roman", serif;
+  --font-reader-mono: "SFMono-Regular", "Cascadia Code", monospace;
+  --space-3xs: 0.125rem;
+  --space-2xs: 0.25rem;
+  --space-xs: 0.5rem;
+  --space-sm: 0.75rem;
+  --space-md: 1rem;
+  --space-lg: 1.5rem;
+  --space-xl: 2.5rem;
+  --space-2xl: 4rem;
+  --radius-sm: 0.625rem;
+  --radius-md: 1rem;
+  --radius-lg: 1.5rem;
+  --dur-micro: 120ms;
+  --dur-short: 220ms;
+  --dur-long: 420ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --z-raised: 10;
+  --z-sticky: 200;
+  --z-modal: 400;
+}

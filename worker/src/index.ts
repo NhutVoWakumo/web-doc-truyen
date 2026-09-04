@@ -120,8 +120,14 @@ async function processCrawlJob(env: Env, job: CrawlJob) {
 async function processTranslationJob(env: Env, job: TranslationJob) {
   const limits = safetyLimits(env);
   const [chapter] = await rest<{ id: string; title: string; source_text: string | null; translated_text: string | null; book_id: string }[]>(env, `/rest/v1/chapters?id=eq.${job.chapter_id}&select=id,title,source_text,translated_text,book_id`);
-  if (!chapter || chapter.translated_text) return done(env, "translation_jobs", job.id);
+  // A completed translation is immutable: never spend another request on it,
+  // including when an old job survived a deploy or a worker retry.
+  if (!chapter || chapter.translated_text) {
+    if (chapter?.translated_text) await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "ready" }) });
+    return done(env, "translation_jobs", job.id);
+  }
   if (!chapter.source_text) throw new NonRetriableError("Chương không có nội dung nguồn.");
+  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "translating" }) });
   if (chapter.source_text.length > limits.charsPerChapter) throw new NonRetriableError("Chương quá dài so với giới hạn an toàn; không gọi AI.");
   const [book] = await rest<{ owner_id: string }[]>(env, `/rest/v1/books?id=eq.${chapter.book_id}&select=owner_id`);
   const [settings] = book ? await rest<{ ai_model: string | null }[]>(env, `/rest/v1/app_settings?owner_id=eq.${book.owner_id}&select=ai_model`) : [];
@@ -179,7 +185,11 @@ async function continueBackfill(env: Env, id: string, nextUrl: string) {
     body: JSON.stringify({ status: "queued", start_url: nextUrl, attempts: 0, next_run_at: new Date(Date.now() + 15_000).toISOString(), locked_at: null, error_message: null }),
   });
 }
-async function retry(env: Env, table: string, id: string, attempts: number, error: unknown) { const failed = attempts >= 4; const next = new Date(Date.now() + Math.min(60, 2 ** attempts) * 60_000).toISOString(); await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: failed ? "failed" : "queued", next_run_at: next, locked_at: null, error_message: error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi." }) }); }
-async function handleFailure(env: Env, table: string, id: string, attempts: number, error: unknown) { if (error instanceof NonRetriableError) return rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: error.message.slice(0, 500) }) }); return retry(env, table, id, attempts, error); }
-async function deferForBudget(env: Env, id: string) { const tomorrow = new Date(); tomorrow.setUTCHours(24, 5, 0, 0); await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: tomorrow.toISOString(), locked_at: null, error_message: "Đã chạm giới hạn AI an toàn trong ngày; tự thử lại ngày mai." }) }); }
+async function setTranslationChapterStatus(env: Env, jobId: string, status: "queued" | "failed") {
+  const [job] = await rest<{ chapter_id: string }[]>(env, `/rest/v1/translation_jobs?id=eq.${jobId}&select=chapter_id`);
+  if (job) await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: status }) });
+}
+async function retry(env: Env, table: string, id: string, attempts: number, error: unknown) { const failed = attempts >= 4; const next = new Date(Date.now() + Math.min(60, 2 ** attempts) * 60_000).toISOString(); await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: failed ? "failed" : "queued", next_run_at: next, locked_at: null, error_message: error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi." }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, failed ? "failed" : "queued"); }
+async function handleFailure(env: Env, table: string, id: string, attempts: number, error: unknown) { if (error instanceof NonRetriableError) { await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: error.message.slice(0, 500) }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed"); return; } return retry(env, table, id, attempts, error); }
+async function deferForBudget(env: Env, id: string) { const tomorrow = new Date(); tomorrow.setUTCHours(24, 5, 0, 0); await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: tomorrow.toISOString(), locked_at: null, error_message: "Đã chạm giới hạn AI an toàn trong ngày; tự thử lại ngày mai." }) }); await setTranslationChapterStatus(env, id, "queued"); }
 function json(value: unknown, status = 200) { return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } }); }

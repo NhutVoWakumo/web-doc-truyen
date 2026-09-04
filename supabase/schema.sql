@@ -80,6 +80,13 @@ create table if not exists public.translation_jobs (
 alter table public.translation_jobs add column if not exists locked_at timestamptz;
 create unique index if not exists one_active_translation_job_per_chapter on public.translation_jobs (chapter_id) where status in ('queued', 'running');
 
+-- These are claim/read paths used repeatedly by the Worker and reader. They
+-- keep the private reader responsive as its local library grows, without
+-- changing data or triggering any translation work.
+create index if not exists chapters_book_number_idx on public.chapters (book_id, chapter_number);
+create index if not exists translation_jobs_claim_idx on public.translation_jobs (status, next_run_at, created_at);
+create index if not exists crawl_jobs_claim_idx on public.crawl_jobs (status, next_run_at, created_at);
+
 create table if not exists public.app_settings (
   owner_id uuid primary key references auth.users(id) on delete cascade,
   ai_model text,

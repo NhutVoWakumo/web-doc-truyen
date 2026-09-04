@@ -1,0 +1,13 @@
+{
+  "scannedAt": "2026-09-04",
+  "framework": "Next.js 16 App Router",
+  "styling": "Tailwind CSS 4 with project CSS custom properties",
+  "fontStack": "system reader UI plus selectable local/system reading fonts",
+  "motion": "motion-cut; CSS transitions only",
+  "spacing": "reader token scale in src/app/tokens.css",
+  "preserved": [
+    "reader routes and Supabase data flow",
+    "user-selectable reading font and font size",
+    "existing mobile-first reader architecture"
+  ]
+}

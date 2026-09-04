@@ -8,7 +8,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { ReactNode } from "react";
 import {
   chapterPath,
-  forgetChapterDetail,
   readCachedDetail,
   readReaderCache,
   rememberChapterDetail,
@@ -28,7 +27,7 @@ import {
 } from "@/lib/reader-preferences";
 import { getSupabaseBrowserClient } from "@/lib/supabase-browser";
 
-type TranslationResult = { ok: boolean; message: string };
+type TranslationResult = { state: "ready" | "queued" | "translating"; message: string };
 
 export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNumber?: number | null }) {
   const pathname = usePathname();
@@ -46,7 +45,6 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   const [indexLoading, setIndexLoading] = useState(true);
   const [contentLoading, setContentLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [translationProgress, setTranslationProgress] = useState<{ chapterId: string; receivedChars: number } | null>(null);
   const [prefetchCycle, setPrefetchCycle] = useState(0);
   const preferences = useSyncExternalStore(subscribeReaderPreferences, readerPreferencesSnapshot, readerPreferencesServerSnapshot);
   const chapterIdRef = useRef<string | null>(null);
@@ -153,6 +151,11 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
 
   const currentIndex = chapters.findIndex((chapter) => chapter.id === chapterId);
   const current = currentIndex >= 0 ? chapters[currentIndex] : null;
+  const pendingChapterIds = useMemo(() => chapters
+    .slice(Math.max(currentIndex, 0), Math.max(currentIndex, 0) + 3)
+    .filter((chapter) => chapter.translation_status === "queued" || chapter.translation_status === "translating")
+    .map((chapter) => chapter.id), [chapters, currentIndex]);
+  const pendingChapterKey = pendingChapterIds.join(",");
   const headers = useCallback(() => ({ authorization: `Bearer ${session?.access_token ?? ""}`, "content-type": "application/json" }), [session]);
 
   useEffect(() => {
@@ -227,46 +230,53 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     });
   }, [current, book, session, headers]);
 
-  const requestTranslation = useCallback(async (chapter: ChapterSummary, force = false): Promise<TranslationResult> => {
+  const requestTranslation = useCallback(async (chapter: ChapterSummary): Promise<TranslationResult> => {
     try {
       const response = await fetch(`/api/chapters/${chapter.id}/translate`, {
         method: "POST",
         headers: headers(),
-        body: JSON.stringify({ force }),
       });
-      const contentType = response.headers.get("content-type") ?? "";
-      if (!contentType.includes("application/x-ndjson") || !response.body) {
-        const payload = await response.json().catch(() => ({})) as { error?: string; message?: string };
-        return { ok: response.ok, message: response.ok ? payload.message ?? "Đã xử lý chương." : payload.error ?? payload.message ?? "Không thể dịch chương." };
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let result: TranslationResult | null = null;
-      const consume = (line: string) => {
-        if (!line.trim()) return;
-        const event = JSON.parse(line) as { type: string; receivedChars?: number; message?: string; error?: string };
-        if (event.type === "started") setTranslationProgress({ chapterId: chapter.id, receivedChars: 0 });
-        if (event.type === "progress") setTranslationProgress({ chapterId: chapter.id, receivedChars: event.receivedChars ?? 0 });
-        if (event.type === "done") result = { ok: true, message: event.message ?? "Đã dịch chương." };
-        if (event.type === "error") result = { ok: false, message: event.error ?? "Không thể dịch chương." };
-      };
-
-      while (true) {
-        const { done, value } = await reader.read();
-        buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        for (const line of lines) consume(line);
-        if (done) break;
-      }
-      if (buffer.trim()) consume(buffer);
-      return result ?? { ok: false, message: "Luồng dịch kết thúc trước khi có kết quả." };
+      const payload = await response.json().catch(() => ({})) as { state?: TranslationResult["state"]; error?: string; message?: string };
+      if (!response.ok || !payload.state) throw new Error(payload.error ?? payload.message ?? "Không thể xếp chương vào hàng đợi dịch.");
+      setChapters((items) => items.map((item) => item.id === chapter.id && item.translation_status !== "ready" ? { ...item, translation_status: payload.state === "translating" ? "translating" : payload.state === "ready" ? "ready" : "queued" } : item));
+      return { state: payload.state, message: payload.message ?? "Đã xếp chương vào hàng đợi dịch." };
     } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "Không thể kết nối tới luồng dịch." };
+      throw new Error(error instanceof Error ? error.message : "Không thể kết nối tới hàng đợi dịch.");
     }
   }, [headers]);
+
+  useEffect(() => {
+    if (!supabase || !session || currentIndex < 0 || !pendingChapterIds.length) return;
+    let active = true;
+    const check = async () => {
+      const { data, error } = await supabase
+        .from("chapters")
+        .select("id,title,translation_status")
+        .in("id", pendingChapterIds);
+      if (!active || error || !data) return;
+      const updates = new Map((data as Pick<ChapterSummary, "id" | "title" | "translation_status">[]).map((chapter) => [chapter.id, chapter]));
+      setChapters((items) => {
+        let changed = false;
+        const next = items.map((chapter) => {
+        const update = updates.get(chapter.id);
+          if (!update || (update.title === chapter.title && update.translation_status === chapter.translation_status)) return chapter;
+          changed = true;
+          return { ...chapter, ...update };
+        });
+        return changed ? next : items;
+      });
+      if (current) {
+        const currentUpdate = updates.get(current.id);
+        if (currentUpdate?.translation_status === "ready") void loadChapterDetail(current, { force: true, display: true });
+      }
+    };
+    void check();
+    const interval = window.setInterval(() => void check(), 10_000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [current, currentIndex, loadChapterDetail, pendingChapterIds, pendingChapterKey, session, supabase]);
 
   useEffect(() => {
     if (!current || !book || !session || currentIndex < 0) return;
@@ -280,18 +290,17 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
       autoRunning.current = true;
       try {
         for (const chapter of windowChapters) {
-          if (chapter.translation_status !== "ready") {
-            const result = await requestTranslation(chapter);
-            if (!result.ok) {
-              setNotice(result.message);
+          if (chapter.translation_status !== "ready" && chapter.translation_status !== "translating") {
+            try {
+              await requestTranslation(chapter);
+            } catch (error) {
+              setNotice(error instanceof Error ? error.message : "Không thể xếp chương vào hàng đợi dịch.");
               break;
             }
-            forgetChapterDetail(session.user.id, chapter.id);
           }
-          await loadChapterDetail(chapter, { force: chapter.translation_status !== "ready", display: chapter.id === chapterIdRef.current });
+          await loadChapterDetail(chapter, { force: chapter.translation_status === "ready", display: chapter.id === chapterIdRef.current });
         }
       } finally {
-        setTranslationProgress(null);
         autoRunning.current = false;
         setPrefetchCycle((cycle) => cycle + 1);
       }
@@ -320,17 +329,16 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     setBusy(false);
   }
 
-  async function translate(force: boolean) {
+  async function translate() {
     if (!current || !session) return;
     setBusy(true);
     setNotice(null);
-    const result = await requestTranslation(current, force);
-    setNotice(result.message);
-    if (result.ok) {
-      forgetChapterDetail(session.user.id, current.id);
-      await loadChapterDetail(current, { force: true, display: true });
+    try {
+      const result = await requestTranslation(current);
+      setNotice(result.message);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Không thể xếp chương vào hàng đợi dịch.");
     }
-    setTranslationProgress(null);
     setBusy(false);
   }
 
@@ -343,31 +351,35 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   const translated = Boolean(renderedDetail?.translated_text);
 
   return (
-    <main className="min-h-[100dvh] bg-[#090c0b] text-stone-100 selection:bg-emerald-300/25">
-      <header className="fixed inset-x-0 top-0 z-10 flex h-16 items-center justify-between border-b border-white/8 bg-[#090c0b]/90 px-5 backdrop-blur-xl md:px-10">
-        <button aria-label="Mở mục lục" onClick={() => setMenu(true)} className="grid size-10 place-items-center rounded-full border border-white/10 text-stone-300 transition hover:border-emerald-300/50 hover:text-emerald-200 active:scale-95"><List size={20} /></button>
-        <p className="max-w-[55vw] truncate text-sm text-stone-500">{book?.title}</p>
-        <Link aria-label="Cài đặt" href="/settings" onClick={() => writeLastReaderPath(current?.chapter_number ?? null)} className="grid size-10 place-items-center rounded-full border border-white/10 text-stone-300 transition hover:border-emerald-300/50 active:scale-95"><GearSix size={19} /></Link>
+    <main className="reader-shell">
+      <header className="reader-topbar">
+        <button aria-label="Mở mục lục" onClick={() => setMenu(true)} className="reader-icon-button"><List size={20} /></button>
+        <p className="reader-topbar__title">{book?.title}</p>
+        <Link aria-label="Cài đặt" href="/settings" onClick={() => writeLastReaderPath(current?.chapter_number ?? null)} className="reader-icon-button"><GearSix size={19} /></Link>
       </header>
 
       {current && (
-        <section key={current.id} className="mx-auto max-w-3xl animate-[fadeIn_.2s_ease-out] px-6 pb-28 pt-24 md:px-10">
-          <div className="mb-12 text-center">
-            <p className="text-xs font-medium tracking-[.24em] text-emerald-300">CHƯƠNG {current.chapter_number}</p>
-            <h1 className="mt-4 text-3xl font-semibold tracking-tight text-stone-50 md:text-5xl">{cleanTitle(current.title)}</h1>
-            <p className="mt-4 text-sm text-stone-500">
+        <section key={current.id} className="reader-document">
+          <div>
+            <p className="reader-chapter-meta">Chương {current.chapter_number}</p>
+            <h1 className="reader-chapter-title">{cleanTitle(current.title)}</h1>
+            <p className="reader-chapter-state">
               {translated
                 ? "Bản dịch AI"
-                : translationProgress?.chapterId === current.id
-                  ? `Đang dịch, đã nhận ${translationProgress.receivedChars.toLocaleString("vi-VN")} ký tự`
-                  : "Bản gốc, đang chờ dịch"}
+                : current.translation_status === "translating"
+                  ? "Đang dịch trong hàng đợi"
+                  : current.translation_status === "queued"
+                    ? "Đang chờ dịch"
+                    : current.translation_status === "failed"
+                      ? "Dịch chưa thành công"
+                      : "Bản gốc"}
             </p>
           </div>
 
           {contentLoading && !renderedDetail
             ? <ContentSkeleton />
             : <article
-                className="whitespace-pre-line text-stone-200"
+                className="reader-content whitespace-pre-line"
                 style={{
                   fontFamily: readerFontStack(preferences.font),
                   fontSize: `${preferences.fontSize}px`,
@@ -378,31 +390,31 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
                 {renderedDetail?.translated_text ?? renderedDetail?.source_text ?? "Chương này chưa có nội dung."}
               </article>}
 
-          <nav className="mt-16 grid grid-cols-2 gap-3 border-t border-white/10 pt-7">
+          <nav className="reader-nav">
             <NavButton disabled={currentIndex <= 0} click={() => openChapter(chapters[currentIndex - 1])}><ArrowLeft /> Chương trước</NavButton>
             <NavButton right disabled={currentIndex >= chapters.length - 1} click={() => openChapter(chapters[currentIndex + 1])}>Chương sau <ArrowRight /></NavButton>
           </nav>
-          {notice && <p className="mt-5 text-center text-sm text-amber-200">{notice}</p>}
+          {notice && <p className="reader-notice">{notice}</p>}
         </section>
       )}
 
       {menu && (
-        <div className="fixed inset-0 z-20 bg-black/70 backdrop-blur-sm" onClick={() => setMenu(false)}>
-          <aside onClick={(event) => event.stopPropagation()} className="ml-auto flex h-full w-full max-w-sm flex-col border-l border-white/10 bg-[#111614] shadow-2xl">
-            <div className="border-b border-white/8 px-5 pb-4 pt-5">
-              <div className="flex items-center justify-between"><div><h2 className="font-semibold text-stone-100">Mục lục</h2><p className="mt-1 text-xs text-stone-500">{chapters.length.toLocaleString("vi-VN")} chương</p></div><button aria-label="Đóng" onClick={() => setMenu(false)} className="rounded-lg p-2 text-stone-400 transition hover:bg-white/5 hover:text-stone-100 active:scale-95"><X size={22} /></button></div>
-              {current && <div className="mt-4 rounded-xl border border-emerald-300/20 bg-emerald-300/8 px-3 py-2 text-sm text-emerald-100"><span className="text-emerald-300">Đang đọc</span><span className="mx-2 text-emerald-100/35">/</span>Chương {current.chapter_number}</div>}
+        <div className="reader-scrim" onClick={() => setMenu(false)}>
+          <aside onClick={(event) => event.stopPropagation()} className="reader-drawer">
+            <div className="reader-drawer__header">
+              <div className="flex items-center justify-between"><div><h2 className="reader-drawer__heading">Mục lục</h2><p className="reader-drawer__count">{chapters.length.toLocaleString("vi-VN")} chương</p></div><button aria-label="Đóng" onClick={() => setMenu(false)} className="reader-icon-button"><X size={20} /></button></div>
+              {current && <div className="reader-drawer__current"><strong>Đang đọc</strong><span className="mx-2 opacity-40">/</span>Chương {current.chapter_number}</div>}
             </div>
-            <div className="flex-1 overflow-y-auto overscroll-contain px-3 py-3">
-              <div className="space-y-1.5">
+            <div className="reader-drawer__list">
+              <div className="space-y-1">
                 {chapters.map((chapter) => {
                   const active = chapter.id === current?.id;
-                  const status = chapter.translation_status === "ready" ? "Đã dịch" : chapter.translation_status === "translating" ? "Đang dịch" : "Bản gốc";
+                  const status = chapter.translation_status === "ready" ? "Đã dịch" : chapter.translation_status === "translating" ? "Đang dịch" : chapter.translation_status === "queued" ? "Đang chờ" : chapter.translation_status === "failed" ? "Cần thử lại" : "Bản gốc";
                   const statusStyle = chapter.translation_status === "ready"
-                    ? "bg-emerald-300/10 text-emerald-200"
-                    : chapter.translation_status === "translating"
-                      ? "bg-amber-200/10 text-amber-100"
-                      : "bg-white/5 text-stone-500";
+                    ? "chapter-status--ready"
+                    : chapter.translation_status === "translating" || chapter.translation_status === "queued"
+                      ? "chapter-status--translating"
+                      : "chapter-status--source";
 
                   return (
                     <button
@@ -410,21 +422,21 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
                       ref={active ? activeChapterRef : null}
                       aria-current={active ? "page" : undefined}
                       onClick={() => openChapter(chapter)}
-                      className={`group grid w-full grid-cols-[3.75rem_minmax(0,1fr)] gap-3 rounded-xl border p-3 text-left transition duration-200 active:scale-[.99] ${active ? "border-emerald-300/35 bg-emerald-300/10 text-stone-50 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]" : "border-transparent text-stone-400 hover:border-white/8 hover:bg-white/[0.035]"}`}
+                      className="reader-drawer__chapter"
                     >
-                      <span className={`pt-0.5 text-xs font-medium tabular-nums ${active ? "text-emerald-200" : "text-stone-600 group-hover:text-stone-500"}`}>Chương {chapter.chapter_number}</span>
+                      <span className="reader-drawer__number">Chương {chapter.chapter_number}</span>
                       <span className="min-w-0">
-                        <span className={`block truncate text-sm leading-5 ${active ? "font-medium" : ""}`}>{cleanTitle(chapter.title) || "Không có tiêu đề"}</span>
-                        <span className={`mt-1.5 inline-flex rounded-md px-1.5 py-0.5 text-[10px] font-medium ${statusStyle}`}>{status}</span>
+                        <span className="reader-drawer__chapter-title">{cleanTitle(chapter.title) || "Không có tiêu đề"}</span>
+                        <span className={`chapter-status ${statusStyle}`}>{status}</span>
                       </span>
                     </button>
                   );
                 })}
               </div>
             </div>
-            <div className="border-t border-white/8 p-5">
-            <button disabled={busy || !current} onClick={() => void translate(current?.translation_status === "ready")} className="w-full rounded-xl bg-emerald-300 px-4 py-3 text-sm font-semibold text-[#082019] transition hover:bg-emerald-200 active:scale-[.99] disabled:opacity-50">
-              {busy ? "Đang dịch…" : current?.translation_status === "ready" ? "Dịch lại chương này" : "Dịch chương này"}
+            <div className="reader-drawer__footer">
+            <button disabled={busy || !current || current?.translation_status === "ready" || current?.translation_status === "queued" || current?.translation_status === "translating"} onClick={() => void translate()} className="reader-primary-action">
+              {busy ? "Đang xếp hàng…" : current?.translation_status === "failed" ? "Thử dịch lại chương này" : "Dịch chương này"}
             </button>
             </div>
           </aside>
@@ -454,23 +466,23 @@ function replaceReaderUrl(chapterNumber: number | null) {
 }
 
 function Login({ email, password, busy, notice, setEmail, setPassword, submit }: { email: string; password: string; busy: boolean; notice: string | null; setEmail: (value: string) => void; setPassword: (value: string) => void; submit: () => void }) {
-  return <main className="grid min-h-[100dvh] place-items-center bg-[#090c0b] px-5 text-stone-100"><section className="w-full max-w-md rounded-2xl border border-white/10 bg-[#111614] p-7"><h1 className="text-3xl font-semibold">Mở thư khố</h1><p className="mt-2 text-sm text-stone-500">Đăng nhập để tiếp tục đọc.</p><label className="mt-7 block text-sm text-stone-300">Email</label><input value={email} onChange={(event) => setEmail(event.target.value)} type="email" autoComplete="email" className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-4 py-3 outline-none focus:border-emerald-300/50" /><label className="mt-4 block text-sm text-stone-300">Mật khẩu</label><input value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete="current-password" className="mt-2 w-full rounded-xl border border-white/10 bg-black/20 px-4 py-3 outline-none focus:border-emerald-300/50" /><button disabled={busy || !email || !password} onClick={submit} className="mt-5 w-full rounded-xl bg-emerald-300 p-3 font-semibold text-[#082019] active:scale-[.99] disabled:opacity-50">{busy ? "Đang đăng nhập…" : "Đăng nhập"}</button>{notice && <p className="mt-4 text-sm text-amber-200">{notice}</p>}</section></main>;
+  return <main className="reader-auth"><section className="reader-auth__panel"><p className="reader-chapter-meta">Tàng Thư Các</p><h1 className="reader-auth__title">Mở thư khố</h1><p className="reader-auth__copy">Đăng nhập để tiếp tục đọc.</p><label className="reader-auth__label">Email</label><input value={email} onChange={(event) => setEmail(event.target.value)} type="email" autoComplete="email" className="reader-auth__input" /><label className="reader-auth__label">Mật khẩu</label><input value={password} onChange={(event) => setPassword(event.target.value)} type="password" autoComplete="current-password" className="reader-auth__input" /><button disabled={busy || !email || !password} onClick={submit} className="reader-primary-action reader-auth__submit">{busy ? "Đang đăng nhập…" : "Đăng nhập"}</button>{notice && <p className="reader-auth__notice">{notice}</p>}</section></main>;
 }
 
 function ReaderSkeleton() {
-  return <main className="min-h-[100dvh] animate-pulse bg-[#090c0b] px-6 pt-28"><div className="mx-auto max-w-3xl"><div className="mx-auto h-3 w-28 rounded bg-white/8" /><div className="mx-auto mt-5 h-10 w-2/3 rounded bg-white/8" /><div className="mt-14 space-y-5">{Array.from({ length: 9 }, (_, index) => <div key={index} className="h-4 rounded bg-white/6" style={{ width: `${82 + (index % 3) * 7}%` }} />)}</div></div></main>;
+  return <main className="reader-skeleton" aria-label="Đang tải thư khố"><div className="reader-skeleton__document"><div className="reader-skeleton__line reader-skeleton__line--short" /><div className="reader-skeleton__line reader-skeleton__line--title" /><div className="reader-skeleton__copy">{Array.from({ length: 9 }, (_, index) => <div key={index} className="reader-skeleton__line" style={{ width: `${82 + (index % 3) * 7}%` }} />)}</div></div></main>;
 }
 
 function ContentSkeleton() {
-  return <div className="animate-pulse space-y-5" aria-label="Đang tải nội dung chương">{Array.from({ length: 10 }, (_, index) => <div key={index} className="h-4 rounded bg-white/6" style={{ width: `${78 + (index % 4) * 6}%` }} />)}</div>;
+  return <div className="reader-skeleton__copy" aria-label="Đang tải nội dung chương">{Array.from({ length: 10 }, (_, index) => <div key={index} className="reader-skeleton__line" style={{ width: `${78 + (index % 4) * 6}%` }} />)}</div>;
 }
 
 function EmptyLibrary({ notice }: { notice: string | null }) {
-  return <main className="grid min-h-[100dvh] place-items-center bg-[#090c0b] px-6 text-center text-stone-100"><div><h1 className="text-2xl font-semibold">Chưa có chương để đọc</h1><p className="mt-3 text-sm text-stone-500">{notice ?? "Hãy kiểm tra lại dữ liệu truyện."}</p></div></main>;
+  return <main className="reader-empty"><div><h1>Chưa có chương để đọc</h1><p>{notice ?? "Hãy kiểm tra lại dữ liệu truyện."}</p></div></main>;
 }
 
 function NavButton({ disabled, click, right, children }: { disabled: boolean; click: () => void; right?: boolean; children: ReactNode }) {
-  return <button disabled={disabled} onClick={click} className={`flex items-center gap-2 rounded-xl border border-white/10 p-4 text-sm text-stone-300 transition hover:bg-white/5 active:scale-[.98] disabled:opacity-25 ${right ? "justify-end" : ""}`}>{children}</button>;
+  return <button disabled={disabled} onClick={click} className={`reader-nav-button ${right ? "justify-end" : ""}`}>{children}</button>;
 }
 
 function cleanTitle(value: string) {
