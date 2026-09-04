@@ -8,7 +8,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { ReactNode } from "react";
 import {
   chapterPath,
+  readChapterScrollPosition,
   readCachedDetail,
+  rememberChapterScrollPosition,
   readReaderCache,
   rememberChapterDetail,
   rememberCurrentChapter,
@@ -47,6 +49,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   const [notice, setNotice] = useState<string | null>(null);
   const [prefetchCycle, setPrefetchCycle] = useState(0);
   const [pageVisible, setPageVisible] = useState(true);
+  const [readingProgress, setReadingProgress] = useState(0);
   const preferences = useSyncExternalStore(subscribeReaderPreferences, readerPreferencesSnapshot, readerPreferencesServerSnapshot);
   const chapterIdRef = useRef<string | null>(null);
   const pathnameRef = useRef(pathname);
@@ -54,6 +57,8 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   const autoKey = useRef<string | null>(null);
   const autoRunning = useRef(false);
   const activeChapterRef = useRef<HTMLButtonElement | null>(null);
+  const restoredChapterRef = useRef<string | null>(null);
+  const scrollSaveTimer = useRef<number | null>(null);
 
   useEffect(() => {
     pathnameRef.current = pathname;
@@ -223,6 +228,31 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   }, [current, loadChapterDetail]);
 
   useEffect(() => {
+    if (!session || !current || detail?.id !== current.id || restoredChapterRef.current === current.id) return;
+    restoredChapterRef.current = current.id;
+    const position = readChapterScrollPosition(session.user.id, current.id);
+    const frame = window.requestAnimationFrame(() => window.scrollTo({ top: position, behavior: "auto" }));
+    return () => window.cancelAnimationFrame(frame);
+  }, [current, detail?.id, session]);
+
+  useEffect(() => {
+    if (!session || !current) return;
+    const updateProgress = () => {
+      const scrollable = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      setReadingProgress(Math.min(100, Math.max(0, (window.scrollY / scrollable) * 100)));
+      if (scrollSaveTimer.current) window.clearTimeout(scrollSaveTimer.current);
+      scrollSaveTimer.current = window.setTimeout(() => rememberChapterScrollPosition(session.user.id, current.id, window.scrollY), 600);
+    };
+    updateProgress();
+    window.addEventListener("scroll", updateProgress, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", updateProgress);
+      if (scrollSaveTimer.current) window.clearTimeout(scrollSaveTimer.current);
+      rememberChapterScrollPosition(session.user.id, current.id, window.scrollY);
+    };
+  }, [current, session]);
+
+  useEffect(() => {
     if (!current || !book || !session) return;
     rememberCurrentChapter(session.user.id, current.chapter_number);
     writeLastReaderPath(current.chapter_number);
@@ -368,6 +398,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
         <p className="reader-topbar__title">{book?.title}</p>
         <Link aria-label="Cài đặt" href="/settings" onClick={() => writeLastReaderPath(current?.chapter_number ?? null)} className="reader-icon-button"><GearSix size={19} /></Link>
       </header>
+      <div className="reader-progress" aria-hidden="true"><span style={{ transform: `scaleX(${readingProgress / 100})` }} /></div>
 
       {current && (
         <section key={current.id} className="reader-document">

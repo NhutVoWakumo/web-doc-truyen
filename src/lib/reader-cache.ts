@@ -32,6 +32,7 @@ type ReaderCache = {
 const memory = new Map<string, ReaderCache>();
 const lastPathKey = "xian-reader:last-path";
 const maxCachedDetails = 6;
+const maxScrollPositions = 32;
 
 function storageKey(userId: string) {
   return `xian-reader:library:v2:${userId}`;
@@ -39,6 +40,10 @@ function storageKey(userId: string) {
 
 function legacyStorageKey(userId: string) {
   return `xian-reader:library:v1:${userId}`;
+}
+
+function scrollStorageKey(userId: string) {
+  return `xian-reader:scroll:v1:${userId}`;
 }
 
 export function chapterPath(chapterNumber: number | null) {
@@ -117,6 +122,27 @@ export function rememberCurrentChapter(userId: string, currentNumber: number | n
 
 export function readCachedDetail(userId: string, chapterId: string) {
   return readReaderCache(userId)?.details[chapterId] ?? null;
+}
+
+export function readChapterScrollPosition(userId: string, chapterId: string) {
+  if (typeof window === "undefined") return 0;
+  try {
+    const positions = JSON.parse(window.localStorage.getItem(scrollStorageKey(userId)) ?? "{}") as Record<string, number>;
+    return Math.max(0, positions[chapterId] ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function rememberChapterScrollPosition(userId: string, chapterId: string, top: number) {
+  if (typeof window === "undefined") return;
+  try {
+    const existing = JSON.parse(window.localStorage.getItem(scrollStorageKey(userId)) ?? "{}") as Record<string, number>;
+    const entries = Object.entries({ ...existing, [chapterId]: Math.max(0, Math.round(top)) }).slice(-maxScrollPositions);
+    window.localStorage.setItem(scrollStorageKey(userId), JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Scroll recovery is optional and should never interrupt reading.
+  }
 }
 
 export function rememberChapterDetail(userId: string, detail: ChapterDetail) {
