@@ -29,7 +29,7 @@ import {
 } from "@/lib/reader-preferences";
 import { getSupabaseBrowserClient } from "@/lib/supabase-browser";
 
-type TranslationResult = { state: "ready" | "queued" | "translating"; message: string };
+type TranslationResult = { state: "ready" | "queued" | "translating"; message: string; chapterIds?: string[] };
 
 export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNumber?: number | null }) {
   const pathname = usePathname();
@@ -268,16 +268,18 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     });
   }, [current, book, session, headers]);
 
-  const requestTranslation = useCallback(async (chapter: ChapterSummary): Promise<TranslationResult> => {
+  const requestTranslation = useCallback(async (chapter: ChapterSummary, windowChapterIds?: string[]): Promise<TranslationResult> => {
     try {
       const response = await fetch(`/api/chapters/${chapter.id}/translate`, {
         method: "POST",
         headers: headers(),
+        body: JSON.stringify(windowChapterIds ? { windowChapterIds } : {}),
       });
-      const payload = await response.json().catch(() => ({})) as { state?: TranslationResult["state"]; error?: string; message?: string };
+      const payload = await response.json().catch(() => ({})) as { state?: TranslationResult["state"]; chapterIds?: string[]; error?: string; message?: string };
       if (!response.ok || !payload.state) throw new Error(payload.error ?? payload.message ?? "Không thể xếp chương vào hàng đợi dịch.");
-      setChapters((items) => items.map((item) => item.id === chapter.id && item.translation_status !== "ready" ? { ...item, translation_status: payload.state === "translating" ? "translating" : payload.state === "ready" ? "ready" : "queued" } : item));
-      return { state: payload.state, message: payload.message ?? "Đã xếp chương vào hàng đợi dịch." };
+      const queuedIds = new Set(payload.chapterIds ?? [chapter.id]);
+      setChapters((items) => items.map((item) => queuedIds.has(item.id) && item.translation_status !== "ready" ? { ...item, translation_status: item.id === chapter.id && payload.state === "translating" ? "translating" : "queued" } : item));
+      return { state: payload.state, chapterIds: payload.chapterIds, message: payload.message ?? "Đã xếp chương vào hàng đợi dịch." };
     } catch (error) {
       throw new Error(error instanceof Error ? error.message : "Không thể kết nối tới hàng đợi dịch.");
     }
@@ -327,20 +329,17 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     void (async () => {
       autoRunning.current = true;
       try {
-        for (const chapter of windowChapters) {
-          if (chapter.translation_status !== "ready" && chapter.translation_status !== "translating") {
-            try {
-              await requestTranslation(chapter);
-            } catch (error) {
-              setNotice(error instanceof Error ? error.message : "Không thể xếp chương vào hàng đợi dịch.");
-              break;
-            }
-          }
-          const isCurrent = chapter.id === chapterIdRef.current;
-          const isNext = chapter.id === chapters[currentIndex + 1]?.id;
-          const shouldCacheDetail = isCurrent || (chapter.translation_status === "ready" && (!preferences.dataSaver || isNext));
-          if (shouldCacheDetail) await loadChapterDetail(chapter, { force: chapter.translation_status === "ready", display: isCurrent });
-        }
+        // Give the reader's next two chapters priority. Current chapter comes
+        // last so moving forward does not wait behind a fresh manual visit.
+        const prioritizedWindow = [...windowChapters.slice(1), ...windowChapters.slice(0, 1)];
+        const pendingWindow = prioritizedWindow.filter((chapter) => chapter.translation_status !== "ready");
+        if (pendingWindow.length) await requestTranslation(pendingWindow[0], prioritizedWindow.map((chapter) => chapter.id));
+        const currentChapter = windowChapters[0];
+        if (currentChapter) await loadChapterDetail(currentChapter, { force: currentChapter.translation_status === "ready", display: true });
+        const nextChapter = windowChapters[1];
+        if (nextChapter?.translation_status === "ready") await loadChapterDetail(nextChapter, { force: true, display: false });
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "Không thể giữ cửa sổ dịch N đến N+2.");
       } finally {
         autoRunning.current = false;
         setPrefetchCycle((cycle) => cycle + 1);
@@ -414,7 +413,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
                     ? "Đang chờ dịch"
                     : current.translation_status === "failed"
                       ? "Dịch chưa thành công"
-                      : "Bản gốc"}
+                      : "Chưa dịch"}
             </p>
           </div>
 
@@ -451,7 +450,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
               <div className="space-y-1">
                 {chapters.map((chapter) => {
                   const active = chapter.id === current?.id;
-                  const status = chapter.translation_status === "ready" ? "Đã dịch" : chapter.translation_status === "translating" ? "Đang dịch" : chapter.translation_status === "queued" ? "Đang chờ" : chapter.translation_status === "failed" ? "Cần thử lại" : "Bản gốc";
+                  const status = chapter.translation_status === "ready" ? "Đã dịch" : chapter.translation_status === "translating" ? "Đang dịch" : chapter.translation_status === "queued" ? "Đang chờ lượt dịch" : chapter.translation_status === "failed" ? "Cần thử lại" : "Chưa dịch";
                   const statusStyle = chapter.translation_status === "ready"
                     ? "chapter-status--ready"
                     : chapter.translation_status === "translating" || chapter.translation_status === "queued"

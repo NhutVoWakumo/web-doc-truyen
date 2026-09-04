@@ -34,17 +34,20 @@ create table if not exists public.chapters (
   source_url text not null,
   source_text text,
   translated_text text,
-  translation_status text not null default 'queued' check (translation_status in ('queued', 'translating', 'ready', 'failed')),
+  translation_status text not null default 'idle' check (translation_status in ('idle', 'queued', 'translating', 'ready', 'failed')),
   content_hash text,
   created_at timestamptz not null default now(),
   unique (book_id, external_id)
 );
+alter table public.chapters alter column translation_status set default 'idle';
+alter table public.chapters drop constraint if exists chapters_translation_status_check;
+alter table public.chapters add constraint chapters_translation_status_check check (translation_status in ('idle', 'queued', 'translating', 'ready', 'failed'));
 
 create table if not exists public.crawl_jobs (
   id uuid primary key default gen_random_uuid(),
   book_id uuid not null references public.books(id) on delete cascade,
   requested_by uuid references auth.users(id) on delete set null,
-  status text not null default 'queued' check (status in ('queued', 'running', 'done', 'failed')),
+  status text not null default 'queued' check (status in ('queued', 'running', 'done', 'failed', 'cancelled')),
   source text not null default 'manual' check (source in ('manual', 'schedule')),
   kind text not null default 'prefetch' check (kind in ('import', 'prefetch', 'backfill')),
   start_url text,
@@ -78,7 +81,19 @@ create table if not exists public.translation_jobs (
   finished_at timestamptz
 );
 alter table public.translation_jobs add column if not exists locked_at timestamptz;
+alter table public.translation_jobs drop constraint if exists translation_jobs_status_check;
+alter table public.translation_jobs add constraint translation_jobs_status_check check (status in ('queued', 'running', 'done', 'failed', 'cancelled'));
 create unique index if not exists one_active_translation_job_per_chapter on public.translation_jobs (chapter_id) where status in ('queued', 'running');
+
+-- Crawling never implies translation. Correct legacy rows that were labelled
+-- queued before an actual translation job existed.
+update public.chapters as chapter
+set translation_status = 'idle'
+where chapter.translation_status = 'queued'
+  and not exists (
+    select 1 from public.translation_jobs as job
+    where job.chapter_id = chapter.id and job.status in ('queued', 'running')
+  );
 
 -- These are claim/read paths used repeatedly by the Worker and reader. They
 -- keep the private reader responsive as its local library grows, without

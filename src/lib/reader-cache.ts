@@ -10,7 +10,7 @@ export type ChapterSummary = {
   external_id: string;
   chapter_number: number | null;
   title: string;
-  translation_status: "queued" | "translating" | "ready" | "failed";
+  translation_status: "idle" | "queued" | "translating" | "ready" | "failed";
 };
 
 export type ChapterDetail = ChapterSummary & {

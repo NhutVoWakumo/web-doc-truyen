@@ -112,7 +112,7 @@ async function processCrawlJob(env: Env, job: CrawlJob) {
   if (!chapters.length) throw new Error("Nguồn không trả về chương mới.");
   await rest(env, "/rest/v1/chapters?on_conflict=book_id,external_id", {
     method: "POST", headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
-    body: JSON.stringify(chapters.map((chapter) => ({ book_id: job.book_id, external_id: chapter.externalId, chapter_number: chapter.number, title: chapter.title, source_url: chapter.sourceUrl, source_text: chapter.sourceText, content_hash: chapter.contentHash, translation_status: "queued" }))),
+    body: JSON.stringify(chapters.map((chapter) => ({ book_id: job.book_id, external_id: chapter.externalId, chapter_number: chapter.number, title: chapter.title, source_url: chapter.sourceUrl, source_text: chapter.sourceText, content_hash: chapter.contentHash, translation_status: "idle" }))),
   });
   if (job.kind === "import" || job.kind === "backfill") await rest(env, `/rest/v1/books?id=eq.${job.book_id}`, { method: "PATCH", body: JSON.stringify({ title: chapters[0].novelTitle, updated_at: new Date().toISOString() }) });
   // Crawling is deliberately isolated from AI. It only stores source_text; a
