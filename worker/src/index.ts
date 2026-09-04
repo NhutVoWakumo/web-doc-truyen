@@ -15,12 +15,12 @@ type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "ba
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
 type Chapter = { externalId: string; number: number | null; title: string; novelTitle: string; sourceUrl: string; sourceText: string; contentHash: string; nextUrl: string | null };
 class NonRetriableError extends Error {}
-type SafetyLimits = { requestsPerDay: number; charsPerDay: number; charsPerChapter: number; translationsPerCron: number };
+type SafetyLimits = { requestsPerDay: number; charsPerDay: number; charsPerChapter: number; maxTranslationsPerCron: number };
 function safetyLimits(env: Env): SafetyLimits {
   // Strict is the default for initial QC. Change only this Worker variable to `normal` later.
   return env.AI_SAFETY_MODE === "normal"
-    ? { requestsPerDay: 120, charsPerDay: 1_200_000, charsPerChapter: 80_000, translationsPerCron: 3 }
-    : { requestsPerDay: 12, charsPerDay: 120_000, charsPerChapter: 24_000, translationsPerCron: 1 };
+    ? { requestsPerDay: 120, charsPerDay: 1_200_000, charsPerChapter: 80_000, maxTranslationsPerCron: 3 }
+    : { requestsPerDay: 12, charsPerDay: 120_000, charsPerChapter: 24_000, maxTranslationsPerCron: 3 };
 }
 
 const xianxiaPrompt = `Bạn là dịch giả kiêm biên tập viên chuyên tiểu thuyết huyền huyễn, tu tiên Trung Quốc. Dịch như một bản truyện Việt đã được biên tập kỹ, không phải bản dịch thô.
@@ -85,17 +85,19 @@ async function signup(request: Request, env: Env) {
 
 async function runQueue(env: Env) {
   const limits = safetyLimits(env);
+  const translationsByOwner = new Map<string, number>();
   await refreshModels(env).catch((error) => console.error("Model refresh failed", error instanceof Error ? error.message : "Unknown provider error"));
   for (let count = 0; count < 1; count += 1) {
     const [job] = await rpc<CrawlJob[]>(env, "claim_crawl_job");
     if (!job) break;
     await processCrawlJob(env, job).catch((error) => handleFailure(env, "crawl_jobs", job.id, job.attempts, error));
   }
-  // The strict test mode processes just one translation per cron.
-  for (let count = 0; count < limits.translationsPerCron; count += 1) {
+  // Cloudflare invokes this Worker every 5 minutes. Each owner can choose 1–3
+  // translations per invocation; the Worker retains an absolute cap of 3.
+  for (let count = 0; count < limits.maxTranslationsPerCron; count += 1) {
     const [job] = await rpc<TranslationJob[]>(env, "claim_translation_job");
     if (!job) break;
-    await processTranslationJob(env, job).catch((error) => handleFailure(env, "translation_jobs", job.id, job.attempts, error));
+    await processTranslationJob(env, job, translationsByOwner).catch((error) => handleFailure(env, "translation_jobs", job.id, job.attempts, error));
   }
 }
 
@@ -126,7 +128,7 @@ async function processCrawlJob(env: Env, job: CrawlJob) {
   await done(env, "crawl_jobs", job.id);
 }
 
-async function processTranslationJob(env: Env, job: TranslationJob) {
+async function processTranslationJob(env: Env, job: TranslationJob, translationsByOwner: Map<string, number>) {
   const limits = safetyLimits(env);
   const [chapter] = await rest<{ id: string; title: string; source_text: string | null; translated_text: string | null; book_id: string }[]>(env, `/rest/v1/chapters?id=eq.${job.chapter_id}&select=id,title,source_text,translated_text,book_id`);
   // A completed translation is immutable: never spend another request on it,
@@ -139,10 +141,14 @@ async function processTranslationJob(env: Env, job: TranslationJob) {
   await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "translating" }) });
   if (chapter.source_text.length > limits.charsPerChapter) throw new NonRetriableError("Chương quá dài so với giới hạn an toàn; không gọi AI.");
   const [book] = await rest<{ owner_id: string }[]>(env, `/rest/v1/books?id=eq.${chapter.book_id}&select=owner_id`);
-  const [settings] = book ? await rest<{ ai_model: string | null; daily_request_limit: number | null; daily_input_char_limit: number | null }[]>(env, `/rest/v1/app_settings?owner_id=eq.${book.owner_id}&select=ai_model,daily_request_limit,daily_input_char_limit`) : [];
+  const [settings] = book ? await rest<{ ai_model: string | null; daily_request_limit: number | null; daily_input_char_limit: number | null; translations_per_cron: number | null }[]>(env, `/rest/v1/app_settings?owner_id=eq.${book.owner_id}&select=ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron`) : [];
   if (!settings?.ai_model) throw new NonRetriableError("Chưa chọn model dịch.");
   const [model] = await rest<{ id: string }[]>(env, `/rest/v1/provider_models?id=eq.${encodeURIComponent(settings.ai_model)}&select=id`);
   if (!model) throw new NonRetriableError("Model đã chọn không còn trong cache của provider.");
+  const perRunLimit = clampLimit(settings.translations_per_cron, 1, 1, limits.maxTranslationsPerCron);
+  const processed = translationsByOwner.get(book.owner_id) ?? 0;
+  if (processed >= perRunLimit) return deferForNextRun(env, job.id, job.attempts);
+  translationsByOwner.set(book.owner_id, processed + 1);
   // The setting is user-adjustable, but the SQL RPC has absolute ceilings.
   // This remains authoritative even if a request or Worker configuration is bad.
   const requestLimit = clampLimit(settings.daily_request_limit, limits.requestsPerDay, 1, 500);
@@ -209,4 +215,5 @@ async function setTranslationChapterStatus(env: Env, jobId: string, status: "que
 async function retry(env: Env, table: string, id: string, attempts: number, error: unknown) { const failed = attempts >= 4; const next = new Date(Date.now() + Math.min(60, 2 ** attempts) * 60_000).toISOString(); await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: failed ? "failed" : "queued", next_run_at: next, locked_at: null, error_message: error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi." }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, failed ? "failed" : "queued"); }
 async function handleFailure(env: Env, table: string, id: string, attempts: number, error: unknown) { if (error instanceof NonRetriableError) { await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: error.message.slice(0, 500) }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed"); return; } return retry(env, table, id, attempts, error); }
 async function deferForBudget(env: Env, id: string) { const tomorrow = new Date(); tomorrow.setUTCHours(24, 5, 0, 0); await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: tomorrow.toISOString(), locked_at: null, error_message: "Đã chạm ngân sách AI hôm nay; tự thử lại ngày mai hoặc tăng giới hạn trong Settings." }) }); await setTranslationChapterStatus(env, id, "queued"); }
+async function deferForNextRun(env: Env, id: string, attempts: number) { await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: Math.max(0, attempts - 1), next_run_at: new Date(Date.now() + 4 * 60_000).toISOString(), locked_at: null, error_message: "Đã đạt số chương dịch cho lần chạy Worker này; sẽ tiếp tục ở lượt kế tiếp." }) }); await setTranslationChapterStatus(env, id, "queued"); }
 function json(value: unknown, status = 200) { return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } }); }

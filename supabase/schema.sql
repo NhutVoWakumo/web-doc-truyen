@@ -107,6 +107,7 @@ create table if not exists public.app_settings (
   ai_model text,
   daily_request_limit integer not null default 12 check (daily_request_limit between 1 and 500),
   daily_input_char_limit integer not null default 120000 check (daily_input_char_limit between 1000 and 5000000),
+  translations_per_cron integer not null default 1 check (translations_per_cron between 1 and 3),
   updated_at timestamptz not null default now()
 );
 
@@ -114,8 +115,13 @@ create table if not exists public.app_settings (
 -- fields too. Keep this migration re-runnable from the Supabase SQL editor.
 alter table public.app_settings add column if not exists daily_request_limit integer not null default 12;
 alter table public.app_settings add column if not exists daily_input_char_limit integer not null default 120000;
+alter table public.app_settings add column if not exists translations_per_cron integer not null default 1;
 do $$ begin
   alter table public.app_settings add constraint app_settings_daily_request_limit_check check (daily_request_limit between 1 and 500);
+exception when duplicate_object then null;
+end $$;
+do $$ begin
+  alter table public.app_settings add constraint app_settings_translations_per_cron_check check (translations_per_cron between 1 and 3);
 exception when duplicate_object then null;
 end $$;
 do $$ begin
