@@ -138,7 +138,6 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
     return done(env, "translation_jobs", job.id);
   }
   if (!chapter.source_text) throw new NonRetriableError("Chương không có nội dung nguồn.");
-  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "translating" }) });
   if (chapter.source_text.length > limits.charsPerChapter) throw new NonRetriableError("Chương quá dài so với giới hạn an toàn; không gọi AI.");
   const [book] = await rest<{ owner_id: string }[]>(env, `/rest/v1/books?id=eq.${chapter.book_id}&select=owner_id`);
   const [settings] = book ? await rest<{ ai_model: string | null; daily_request_limit: number | null; daily_input_char_limit: number | null; translations_per_cron: number | null }[]>(env, `/rest/v1/app_settings?owner_id=eq.${book.owner_id}&select=ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron`) : [];
@@ -149,6 +148,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   const processed = translationsByOwner.get(book.owner_id) ?? 0;
   if (processed >= perRunLimit) return deferForNextRun(env, job.id, job.attempts);
   translationsByOwner.set(book.owner_id, processed + 1);
+  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "translating" }) });
   // The setting is user-adjustable, but the SQL RPC has absolute ceilings.
   // This remains authoritative even if a request or Worker configuration is bad.
   const requestLimit = clampLimit(settings.daily_request_limit, limits.requestsPerDay, 1, 500);
