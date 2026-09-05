@@ -155,10 +155,12 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   const charLimit = clampLimit(settings.daily_input_char_limit, limits.charsPerDay, 1_000, 5_000_000);
   const reserved = await rpc<boolean>(env, "reserve_ai_budget", { p_owner_id: book.owner_id, p_input_chars: chapter.source_text.length, p_request_limit: requestLimit, p_char_limit: charLimit, p_chapter_limit: limits.charsPerChapter });
   if (!reserved) return deferForBudget(env, job.id);
-  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 3000, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: `Tiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${chapter.source_text}` }] }) });
+  // Streaming makes the upstream connection start delivering data early. This
+  // is materially more resilient than waiting for an entire long chapter and
+  // avoids the provider/proxy 504s seen with buffered responses.
+  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 3000, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: `Tiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${chapter.source_text}` }] }) });
   if (!ai.ok) throw new Error(`AI provider HTTP ${ai.status}.`);
-  const payload = await ai.json() as { choices?: Array<{ message?: { content?: string } }> };
-  const raw = payload.choices?.[0]?.message?.content;
+  const raw = await readOpenAIStream(ai);
   if (!raw) throw new Error("AI provider không trả bản dịch.");
   const parsed = JSON.parse(cleanJson(raw)) as { title?: string; content?: string };
   const translatedTitle = parsed.title?.trim();
@@ -167,6 +169,37 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   validateTranslation(translatedTitle, translated, chapter.source_text);
   await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ title: translatedTitle, translated_text: translated, translation_status: "ready" }) });
   await done(env, "translation_jobs", job.id);
+}
+
+async function readOpenAIStream(response: Response) {
+  if (!response.body) throw new Error("AI provider không trả stream bản dịch.");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let content = "";
+  const consume = (line: string) => {
+    if (!line.startsWith("data:")) return;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") return;
+    try {
+      const chunk = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }> };
+      content += chunk.choices?.[0]?.delta?.content ?? "";
+    } catch {
+      // Ignore provider keepalives or non-JSON SSE metadata; valid content
+      // arrives in regular `data: { ... }` messages.
+    }
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) consume(line);
+    if (done) break;
+  }
+  if (buffer) consume(buffer);
+  if (!content) throw new Error("AI provider không trả nội dung stream.");
+  return content;
 }
 
 async function refreshModels(env: Env) {
