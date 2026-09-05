@@ -127,7 +127,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
       const selectedBook = bookData as Book;
       const { data: chapterData, error: chapterError } = await supabase
         .from("chapters")
-        .select("id,external_id,chapter_number,title,translation_status")
+        .select("id,external_id,chapter_number,title,translation_status,translation_progress,translation_error")
         .eq("book_id", selectedBook.id)
         .order("chapter_number");
       if (!active) return;
@@ -188,7 +188,11 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     if (!supabase || !session) return null;
     const { force = false, display = true } = options;
     const cached = readCachedDetail(session.user.id, chapter.id);
-    const cacheMatches = cached && cached.title === chapter.title && cached.translation_status === chapter.translation_status;
+    const cacheMatches = cached
+      && cached.title === chapter.title
+      && cached.translation_status === chapter.translation_status
+      && cached.translation_progress === chapter.translation_progress
+      && cached.translation_error === chapter.translation_error;
     if (cacheMatches && !force) {
       if (display && chapterIdRef.current === chapter.id) {
         setDetail(cached);
@@ -203,7 +207,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     }
     const includeSource = chapter.translation_status !== "ready";
     const response = includeSource
-      ? await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,source_text,translated_text").eq("id", chapter.id).single()
+      ? await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,source_text,translated_text,translation_draft,translation_progress,translation_error").eq("id", chapter.id).single()
       : await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,translated_text").eq("id", chapter.id).single();
     const { data, error } = response;
     if (error || !data) {
@@ -291,15 +295,20 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     const check = async () => {
       const { data, error } = await supabase
         .from("chapters")
-        .select("id,title,translation_status")
+        .select("id,title,translation_status,translation_progress,translation_draft,translation_error")
         .in("id", pendingChapterIds);
       if (!active || error || !data) return;
-      const updates = new Map((data as Pick<ChapterSummary, "id" | "title" | "translation_status">[]).map((chapter) => [chapter.id, chapter]));
+      const updates = new Map((data as Pick<ChapterSummary, "id" | "title" | "translation_status" | "translation_progress" | "translation_error">[]).map((chapter) => [chapter.id, chapter]));
       setChapters((items) => {
         let changed = false;
         const next = items.map((chapter) => {
         const update = updates.get(chapter.id);
-          if (!update || (update.title === chapter.title && update.translation_status === chapter.translation_status)) return chapter;
+          if (!update || (
+            update.title === chapter.title
+            && update.translation_status === chapter.translation_status
+            && update.translation_progress === chapter.translation_progress
+            && update.translation_error === chapter.translation_error
+          )) return chapter;
           changed = true;
           return { ...chapter, ...update };
         });
@@ -307,7 +316,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
       });
       if (current) {
         const currentUpdate = updates.get(current.id);
-        if (currentUpdate?.translation_status === "ready") void loadChapterDetail(current, { force: true, display: true });
+        if (currentUpdate?.translation_status === "ready" || currentUpdate?.translation_status === "translating") void loadChapterDetail(current, { force: true, display: true });
       }
     };
     void check();
@@ -408,13 +417,18 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
               {translated
                 ? "Bản dịch AI"
                 : current.translation_status === "translating"
-                  ? "Đang dịch trong hàng đợi"
+                  ? `Đang dịch — ${renderedDetail?.translation_progress ?? 0}%`
                   : current.translation_status === "queued"
                     ? "Đang chờ dịch"
                     : current.translation_status === "failed"
                       ? "Dịch chưa thành công"
                       : "Chưa dịch"}
             </p>
+            {current.translation_status === "translating" && (
+              <div className="reader-translation-progress" aria-label={`Bản dịch đang hoàn thành ${renderedDetail?.translation_progress ?? current.translation_progress ?? 1}%`}>
+                <span style={{ width: `${renderedDetail?.translation_progress ?? current.translation_progress ?? 1}%` }} />
+              </div>
+            )}
           </div>
 
           {contentLoading && !renderedDetail
@@ -428,8 +442,10 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
                   textWrap: "pretty",
                 }}
               >
-                {renderedDetail?.translated_text ?? renderedDetail?.source_text ?? "Chương này chưa có nội dung."}
+                {renderedDetail?.translated_text ?? renderedDetail?.translation_draft ?? renderedDetail?.source_text ?? "Chương này chưa có nội dung."}
               </article>}
+
+          {current.translation_status === "failed" && renderedDetail?.translation_error && <p className="reader-notice">{renderedDetail.translation_error}</p>}
 
           <nav className="reader-nav">
             <NavButton disabled={currentIndex <= 0} click={() => openChapter(chapters[currentIndex - 1])}><ArrowLeft /> Chương trước</NavButton>
@@ -450,7 +466,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
               <div className="space-y-1">
                 {chapters.map((chapter) => {
                   const active = chapter.id === current?.id;
-                  const status = chapter.translation_status === "ready" ? "Đã dịch" : chapter.translation_status === "translating" ? "Đang dịch" : chapter.translation_status === "queued" ? "Đang chờ lượt dịch" : chapter.translation_status === "failed" ? "Cần thử lại" : "Chưa dịch";
+                  const status = chapter.translation_status === "ready" ? "Đã dịch" : chapter.translation_status === "translating" ? `Đang dịch ${chapter.translation_progress ?? 1}%` : chapter.translation_status === "queued" ? "Đang chờ lượt dịch" : chapter.translation_status === "failed" ? "Cần thử lại" : "Chưa dịch";
                   const statusStyle = chapter.translation_status === "ready"
                     ? "chapter-status--ready"
                     : chapter.translation_status === "translating" || chapter.translation_status === "queued"

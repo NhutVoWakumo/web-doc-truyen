@@ -34,6 +34,9 @@ create table if not exists public.chapters (
   source_url text not null,
   source_text text,
   translated_text text,
+  translation_draft text,
+  translation_progress integer not null default 0 check (translation_progress between 0 and 100),
+  translation_error text,
   translation_status text not null default 'idle' check (translation_status in ('idle', 'queued', 'translating', 'ready', 'failed')),
   content_hash text,
   created_at timestamptz not null default now(),
@@ -42,6 +45,9 @@ create table if not exists public.chapters (
 alter table public.chapters alter column translation_status set default 'idle';
 alter table public.chapters drop constraint if exists chapters_translation_status_check;
 alter table public.chapters add constraint chapters_translation_status_check check (translation_status in ('idle', 'queued', 'translating', 'ready', 'failed'));
+alter table public.chapters add column if not exists translation_draft text;
+alter table public.chapters add column if not exists translation_progress integer not null default 0;
+alter table public.chapters add column if not exists translation_error text;
 
 create table if not exists public.crawl_jobs (
   id uuid primary key default gen_random_uuid(),

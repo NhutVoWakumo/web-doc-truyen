@@ -71,8 +71,16 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       if (insertError) throw insertError;
     }
     const queuedChapterIds = [...new Set([...activeByChapter.keys(), ...eligible.map((item) => item.id)])];
-    if (queuedChapterIds.length) {
-      const { error: statusError } = await database.from("chapters").update({ translation_status: "queued" }).in("id", queuedChapterIds).is("translated_text", null);
+    const runningChapterIds = [...activeByChapter.entries()].filter(([, status]) => status === "running").map(([chapterId]) => chapterId);
+    const queuedOnlyIds = queuedChapterIds.filter((chapterId) => !runningChapterIds.includes(chapterId));
+    // Never turn a claimed Worker job back into queued. That hid genuine live
+    // translation state whenever the reader refreshed its N..N+2 window.
+    if (queuedOnlyIds.length) {
+      const { error: statusError } = await database.from("chapters").update({ translation_status: "queued" }).in("id", queuedOnlyIds).is("translated_text", null);
+      if (statusError) throw statusError;
+    }
+    if (runningChapterIds.length) {
+      const { error: statusError } = await database.from("chapters").update({ translation_status: "translating" }).in("id", runningChapterIds).is("translated_text", null);
       if (statusError) throw statusError;
     }
     return NextResponse.json({ state: activeByChapter.get(chapter.id) === "running" ? "translating" : "queued", chapterIds: queuedChapterIds, message: "Đã giữ cửa sổ dịch N đến N+2." });

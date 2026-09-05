@@ -11,11 +11,16 @@ export type ChapterSummary = {
   chapter_number: number | null;
   title: string;
   translation_status: "idle" | "queued" | "translating" | "ready" | "failed";
+  translation_progress?: number | null;
+  translation_error?: string | null;
 };
 
 export type ChapterDetail = ChapterSummary & {
   source_text: string | null;
   translated_text: string | null;
+  translation_draft?: string | null;
+  translation_progress?: number | null;
+  translation_error?: string | null;
 };
 
 type ReaderCache = {
@@ -169,5 +174,7 @@ export function summaryFromDetail(detail: ChapterDetail): ChapterSummary {
     chapter_number: detail.chapter_number,
     title: detail.title,
     translation_status: detail.translation_status,
+    translation_progress: detail.translation_progress,
+    translation_error: detail.translation_error,
   };
 }

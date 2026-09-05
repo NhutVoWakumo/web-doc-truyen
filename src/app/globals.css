@@ -93,6 +93,8 @@ button, input, select { font: inherit; }
 .reader-chapter-meta { margin: 0; color: var(--reader-accent); font-family: var(--font-reader-mono); font-size: 0.6875rem; letter-spacing: 0.12em; text-transform: uppercase; }
 .reader-chapter-title { max-width: 18ch; margin: var(--space-sm) auto 0; color: var(--reader-ink); font-size: clamp(1.8rem, 7vw, 3.3rem); font-weight: 650; letter-spacing: -0.035em; line-height: 1.12; overflow-wrap: anywhere; text-align: center; }
 .reader-chapter-state { margin: var(--space-sm) 0 0; color: var(--reader-muted); font-size: 0.8125rem; text-align: center; }
+.reader-translation-progress { width: min(14rem, 70%); height: 0.25rem; margin: var(--space-sm) auto 0; overflow: hidden; border-radius: 999px; background: var(--reader-rule); }
+.reader-translation-progress span { display: block; height: 100%; border-radius: inherit; background: var(--reader-accent); transition: width 700ms var(--ease-out); }
 .reader-content { margin-top: var(--space-2xl); color: var(--reader-copy); font-family: var(--font-reader-copy); font-kerning: normal; text-wrap: pretty; }
 .reader-content::selection { background: var(--reader-accent-soft); color: var(--reader-ink); }
 .reader-nav { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-sm); margin-top: var(--space-2xl); padding-top: var(--space-lg); border-top: 1px solid var(--reader-rule); }
