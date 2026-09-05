@@ -1,6 +1,16 @@
 name = "tang-thu-cac-jobs"
 main = "src/index.ts"
 compatibility_date = "2026-08-14"
+preview_urls = false
+
+[vars]
+CRAWL_BRIDGE_URL = "https://web-doc-truyen-eta.vercel.app/api/internal/crawl"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
 
 [triggers]
 crons = ["*/5 * * * *"]
