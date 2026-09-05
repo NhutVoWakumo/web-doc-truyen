@@ -168,7 +168,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // Streaming makes the upstream connection start delivering data early. This
   // is materially more resilient than waiting for an entire long chapter and
   // avoids the provider/proxy 504s seen with buffered responses.
-  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 3000, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: `Tiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceText}` }] }) });
+  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, signal: AbortSignal.timeout(90_000), body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 3000, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: `Tiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceText}` }] }) });
   if (!ai.ok) throw new Error(`AI provider HTTP ${ai.status}.`);
   const raw = await readOpenAIStream(ai, async (partial) => {
     const draft = parseStreamingTranslation(partial).content;
@@ -194,25 +194,32 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   let content = "";
   let lastReported = 0;
   const consume = (line: string) => {
-    if (!line.startsWith("data:")) return;
+    if (!line.startsWith("data:")) return false;
     const data = line.slice(5).trim();
-    if (!data || data === "[DONE]") return;
+    if (!data || data === "[DONE]") return data === "[DONE]";
     try {
-      const chunk = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string } }> };
-      content += chunk.choices?.[0]?.delta?.content ?? "";
+      const chunk = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }> };
+      const choice = chunk.choices?.[0];
+      content += choice?.delta?.content ?? "";
+      return Boolean(choice?.finish_reason);
     } catch {
       // Ignore provider keepalives or non-JSON SSE metadata; valid content
       // arrives in regular `data: { ... }` messages.
+      return false;
     }
   };
+  let finished = false;
   while (true) {
     const { done, value } = await reader.read();
     buffer += decoder.decode(value, { stream: !done });
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? "";
-    for (const line of lines) consume(line);
+    for (const line of lines) finished = consume(line) || finished;
     if (content.length - lastReported >= 1500) { await onProgress(content); lastReported = content.length; }
-    if (done) break;
+    if (done || finished) {
+      if (finished && !done) await reader.cancel();
+      break;
+    }
   }
   if (buffer) consume(buffer);
   if (content.length > lastReported) await onProgress(content);
