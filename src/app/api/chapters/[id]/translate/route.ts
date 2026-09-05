@@ -24,6 +24,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       ? [...new Set(payload.windowChapterIds.filter((value): value is string => typeof value === "string"))].slice(0, 3)
       : [chapter.id];
     if (!requestedIds.includes(chapter.id)) requestedIds.unshift(chapter.id);
+    const priorityByChapter = new Map(requestedIds.map((chapterId, index) => [chapterId, requestedIds.length - index]));
     const { data: windowChapters, error: windowError } = await user.database
       .from("chapters")
       .select("id,source_text,translated_text,translation_status")
@@ -65,7 +66,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       : { data: [], error: null };
     if (retriedError) throw retriedError;
     const retriedChapterIds = new Set((retriedJobs ?? []).map((job) => job.chapter_id));
-    const inserts = toQueue.filter((item) => !retriedChapterIds.has(item.id)).map((item) => ({ chapter_id: item.id, status: "queued", attempts: 0, next_run_at: new Date().toISOString() }));
+    const inserts = toQueue.filter((item) => !retriedChapterIds.has(item.id)).map((item) => ({ chapter_id: item.id, status: "queued", attempts: 0, next_run_at: new Date().toISOString(), priority: priorityByChapter.get(item.id) ?? 0 }));
     if (inserts.length) {
       const { error: insertError } = await database.from("translation_jobs").insert(inserts);
       if (insertError) throw insertError;
@@ -83,9 +84,35 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       const { error: statusError } = await database.from("chapters").update({ translation_status: "translating" }).in("id", runningChapterIds).is("translated_text", null);
       if (statusError) throw statusError;
     }
+    // A direct reader request is more important than stale prefetch jobs, but
+    // still bounded to the N..N+2 window and the daily budget RPC.
+    await Promise.all([...priorityByChapter.entries()].map(async ([chapterId, priority]) => {
+      await database.from("translation_jobs").update({ priority }).eq("chapter_id", chapterId).eq("status", "queued");
+    }));
+    await triggerWorker();
     return NextResponse.json({ state: activeByChapter.get(chapter.id) === "running" ? "translating" : "queued", chapterIds: queuedChapterIds, message: "Đã giữ cửa sổ dịch N đến N+2." });
 
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể dịch chương." }, { status: 400 });
+  }
+}
+
+async function triggerWorker() {
+  const signupUrl = process.env.WORKER_SIGNUP_URL;
+  const secret = process.env.CRAWL_BRIDGE_SECRET;
+  if (!signupUrl || !secret) return;
+  const endpoint = new URL(signupUrl);
+  endpoint.pathname = "/run";
+  endpoint.search = "";
+  try {
+    await fetch(endpoint, {
+      method: "POST",
+      headers: { "x-crawl-bridge-secret": secret },
+      cache: "no-store",
+      signal: AbortSignal.timeout(4_000),
+    });
+  } catch {
+    // Cron remains a safe fallback if the immediate wake-up is temporarily
+    // unavailable. The queued job and its daily budget guard are unchanged.
   }
 }

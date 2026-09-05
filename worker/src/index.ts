@@ -53,10 +53,18 @@ function clampLimit(value: number | null | undefined, fallback: number, min: num
 }
 
 const worker = {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname !== "/signup" || request.method !== "POST") return new Response("Not found", { status: 404 });
-    return signup(request, env);
+    if (url.pathname === "/signup" && request.method === "POST") return signup(request, env);
+    // The reader's server route invokes this only after it has atomically put
+    // a chapter into the DB queue. The shared server secret means a public
+    // Worker URL alone cannot spend AI budget or start arbitrary work.
+    if (url.pathname === "/run" && request.method === "POST") {
+      if (!env.CRAWL_BRIDGE_SECRET || !constantTimeEqual(request.headers.get("x-crawl-bridge-secret") ?? "", env.CRAWL_BRIDGE_SECRET)) return new Response("Not found", { status: 404 });
+      ctx.waitUntil(runQueue(env, 1));
+      return json({ accepted: true }, 202);
+    }
+    return new Response("Not found", { status: 404 });
   },
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(runQueue(env));
@@ -84,7 +92,7 @@ async function signup(request: Request, env: Env) {
   }
 }
 
-async function runQueue(env: Env) {
+async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
   const limits = safetyLimits(env);
   const translationsByOwner = new Map<string, number>();
   await refreshModels(env).catch((error) => console.error("Model refresh failed", error instanceof Error ? error.message : "Unknown provider error"));
@@ -95,7 +103,7 @@ async function runQueue(env: Env) {
   }
   // Cloudflare invokes this Worker every 5 minutes. Each owner can choose 1–3
   // translations per invocation; the Worker retains an absolute cap of 3.
-  for (let count = 0; count < limits.maxTranslationsPerCron; count += 1) {
+  for (let count = 0; count < Math.min(limits.maxTranslationsPerCron, maxTranslations); count += 1) {
     const [job] = await rpc<TranslationJob[]>(env, "claim_translation_job");
     if (!job) break;
     await processTranslationJob(env, job, translationsByOwner).catch((error) => handleFailure(env, "translation_jobs", job.id, job.attempts, error));

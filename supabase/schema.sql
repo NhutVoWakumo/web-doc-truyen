@@ -87,6 +87,7 @@ create table if not exists public.translation_jobs (
   finished_at timestamptz
 );
 alter table public.translation_jobs add column if not exists locked_at timestamptz;
+alter table public.translation_jobs add column if not exists priority integer not null default 0;
 alter table public.translation_jobs drop constraint if exists translation_jobs_status_check;
 alter table public.translation_jobs add constraint translation_jobs_status_check check (status in ('queued', 'running', 'done', 'failed', 'cancelled'));
 create unique index if not exists one_active_translation_job_per_chapter on public.translation_jobs (chapter_id) where status in ('queued', 'running');
@@ -105,7 +106,7 @@ where chapter.translation_status = 'queued'
 -- keep the private reader responsive as its local library grows, without
 -- changing data or triggering any translation work.
 create index if not exists chapters_book_number_idx on public.chapters (book_id, chapter_number);
-create index if not exists translation_jobs_claim_idx on public.translation_jobs (status, next_run_at, created_at);
+create index if not exists translation_jobs_claim_idx on public.translation_jobs (status, next_run_at, priority desc, created_at);
 create index if not exists crawl_jobs_claim_idx on public.crawl_jobs (status, next_run_at, created_at);
 
 create table if not exists public.app_settings (
@@ -211,7 +212,7 @@ begin
   where status = 'running' and locked_at < now() - interval '20 minutes';
   select * into claimed from public.translation_jobs
   where status = 'queued' and next_run_at <= now()
-  order by created_at for update skip locked limit 1;
+  order by priority desc, created_at for update skip locked limit 1;
   if found then
     update public.translation_jobs set status = 'running', locked_at = now(), attempts = attempts + 1 where id = claimed.id returning * into claimed;
     return next claimed;

@@ -338,11 +338,10 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     void (async () => {
       autoRunning.current = true;
       try {
-        // Give the reader's next two chapters priority. Current chapter comes
-        // last so moving forward does not wait behind a fresh manual visit.
-        const prioritizedWindow = [...windowChapters.slice(1), ...windowChapters.slice(0, 1)];
-        const pendingWindow = prioritizedWindow.filter((chapter) => chapter.translation_status !== "ready");
-        if (pendingWindow.length) await requestTranslation(pendingWindow[0], prioritizedWindow.map((chapter) => chapter.id));
+        // The visible chapter must never be held behind a speculative N+1 or
+        // N+2 prefetch. The API retains the same bounded three-chapter window.
+        const pendingWindow = windowChapters.filter((chapter) => chapter.translation_status !== "ready");
+        if (pendingWindow.length) await requestTranslation(pendingWindow[0], windowChapters.map((chapter) => chapter.id));
         const currentChapter = windowChapters[0];
         if (currentChapter) await loadChapterDetail(currentChapter, { force: currentChapter.translation_status === "ready", display: true });
         const nextChapter = windowChapters[1];
