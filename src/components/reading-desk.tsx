@@ -445,7 +445,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
                 {renderedDetail?.translated_text ?? renderedDetail?.translation_draft ?? renderedDetail?.source_text ?? "Chương này chưa có nội dung."}
               </article>}
 
-          {current.translation_status === "failed" && renderedDetail?.translation_error && <p className="reader-notice">{renderedDetail.translation_error}</p>}
+          {current.translation_status !== "ready" && renderedDetail?.translation_error && <p className="reader-notice">{renderedDetail.translation_error}</p>}
 
           <nav className="reader-nav">
             <NavButton disabled={currentIndex <= 0} click={() => openChapter(chapters[currentIndex - 1])}><ArrowLeft /> Chương trước</NavButton>
@@ -466,7 +466,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
               <div className="space-y-1">
                 {chapters.map((chapter) => {
                   const active = chapter.id === current?.id;
-                  const status = chapter.translation_status === "ready" ? "Đã dịch" : chapter.translation_status === "translating" ? `Đang dịch ${chapter.translation_progress ?? 1}%` : chapter.translation_status === "queued" ? "Đang chờ lượt dịch" : chapter.translation_status === "failed" ? "Cần thử lại" : "Chưa dịch";
+                  const status = chapter.translation_status === "ready" ? "Đã dịch" : chapter.translation_status === "translating" ? `Đang dịch ${chapter.translation_progress ?? 1}%` : chapter.translation_status === "queued" ? (chapter.translation_error ? "Đang chờ thử lại" : "Đang chờ lượt dịch") : chapter.translation_status === "failed" ? "Cần thử lại" : "Chưa dịch";
                   const statusStyle = chapter.translation_status === "ready"
                     ? "chapter-status--ready"
                     : chapter.translation_status === "translating" || chapter.translation_status === "queued"
