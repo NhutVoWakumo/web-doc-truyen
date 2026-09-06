@@ -36,6 +36,8 @@ create table if not exists public.chapters (
   translated_text text,
   translation_draft text,
   translation_chunk_draft text,
+  translation_raw_draft text,
+  translation_repair_attempts integer not null default 0,
   translation_cursor integer not null default 0,
   translation_title text,
   translation_progress integer not null default 0 check (translation_progress between 0 and 100),
@@ -50,6 +52,8 @@ alter table public.chapters drop constraint if exists chapters_translation_statu
 alter table public.chapters add constraint chapters_translation_status_check check (translation_status in ('idle', 'queued', 'translating', 'ready', 'failed'));
 alter table public.chapters add column if not exists translation_draft text;
 alter table public.chapters add column if not exists translation_chunk_draft text;
+alter table public.chapters add column if not exists translation_raw_draft text;
+alter table public.chapters add column if not exists translation_repair_attempts integer not null default 0;
 alter table public.chapters add column if not exists translation_cursor integer not null default 0;
 alter table public.chapters add column if not exists translation_title text;
 alter table public.chapters add column if not exists translation_progress integer not null default 0;
