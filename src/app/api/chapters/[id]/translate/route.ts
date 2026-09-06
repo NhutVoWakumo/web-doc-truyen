@@ -5,7 +5,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
   try {
     const user = await requireAllowedUser(request);
     const { id } = await context.params;
-    const payload = await request.json().catch(() => ({})) as { windowChapterIds?: unknown };
+    const payload = await request.json().catch(() => ({})) as { windowChapterIds?: unknown; manualRetry?: unknown };
     const { data: chapter, error } = await user.database
       .from("chapters")
       .select("id,source_text,translated_text,translation_status,book_id,books!inner(owner_id)")
@@ -16,6 +16,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     if (error || !chapter) return NextResponse.json({ error: "Không tìm thấy chương." }, { status: 404 });
     if (!chapter.source_text) return NextResponse.json({ error: "Chương chưa có nội dung nguồn." }, { status: 400 });
     const isWindowRequest = Array.isArray(payload.windowChapterIds);
+    const isManualRetry = payload.manualRetry === true;
     if (!isWindowRequest && (chapter.translated_text || chapter.translation_status === "ready")) return NextResponse.json({ state: "ready", chapterIds: [], message: "Chương này đã dịch xong." });
     if (!isWindowRequest && chapter.translation_status === "translating") return NextResponse.json({ state: "translating", chapterIds: [chapter.id], message: "Chương này đang được dịch." });
 
@@ -54,9 +55,12 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       const item = chapterById.get(chapterId);
       return item ? [item] : [];
     });
-    const eligible = orderedWindow.filter((item) => item.source_text && !item.translated_text && item.translation_status !== "translating");
+    // A failed provider request must be visible and stable. Never silently
+    // requeue it from reader prefetch; only the explicit retry button carries
+    // manualRetry and is allowed to spend another AI request.
+    const eligible = orderedWindow.filter((item) => item.source_text && !item.translated_text && item.translation_status !== "translating" && (item.translation_status !== "failed" || isManualRetry));
     const toQueue = eligible.filter((item) => !activeByChapter.has(item.id));
-    const failedIds = toQueue.map((item) => item.id);
+    const failedIds = isManualRetry ? toQueue.filter((item) => item.translation_status === "failed").map((item) => item.id) : [];
     if (failedIds.length) {
       const { error: retryError } = await database.from("translation_jobs").update({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, finished_at: null, error_message: null }).in("chapter_id", failedIds).in("status", ["failed", "cancelled"]);
       if (retryError) throw retryError;

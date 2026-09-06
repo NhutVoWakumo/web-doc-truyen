@@ -272,12 +272,12 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     });
   }, [current, book, session, headers]);
 
-  const requestTranslation = useCallback(async (chapter: ChapterSummary, windowChapterIds?: string[]): Promise<TranslationResult> => {
+  const requestTranslation = useCallback(async (chapter: ChapterSummary, windowChapterIds?: string[], manualRetry = false): Promise<TranslationResult> => {
     try {
       const response = await fetch(`/api/chapters/${chapter.id}/translate`, {
         method: "POST",
         headers: headers(),
-        body: JSON.stringify(windowChapterIds ? { windowChapterIds } : {}),
+        body: JSON.stringify({ ...(windowChapterIds ? { windowChapterIds } : {}), ...(manualRetry ? { manualRetry: true } : {}) }),
       });
       const payload = await response.json().catch(() => ({})) as { state?: TranslationResult["state"]; chapterIds?: string[]; error?: string; message?: string };
       if (!response.ok || !payload.state) throw new Error(payload.error ?? payload.message ?? "Không thể xếp chương vào hàng đợi dịch.");
@@ -340,7 +340,9 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
       try {
         // The visible chapter must never be held behind a speculative N+1 or
         // N+2 prefetch. The API retains the same bounded three-chapter window.
-        const pendingWindow = windowChapters.filter((chapter) => chapter.translation_status !== "ready");
+        // Failed chapters wait for an explicit user retry. Prefetch must never
+        // silently turn a provider outage into repeated paid requests.
+        const pendingWindow = windowChapters.filter((chapter) => chapter.translation_status !== "ready" && chapter.translation_status !== "failed");
         if (pendingWindow.length) await requestTranslation(pendingWindow[0], windowChapters.map((chapter) => chapter.id));
         const currentChapter = windowChapters[0];
         if (currentChapter) await loadChapterDetail(currentChapter, { force: currentChapter.translation_status === "ready", display: true });
@@ -382,7 +384,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     setBusy(true);
     setNotice(null);
     try {
-      const result = await requestTranslation(current);
+      const result = await requestTranslation(current, undefined, true);
       setNotice(result.message);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Không thể xếp chương vào hàng đợi dịch.");

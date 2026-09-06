@@ -95,6 +95,7 @@ async function signup(request: Request, env: Env) {
 async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
   const limits = safetyLimits(env);
   const translationsByOwner = new Map<string, number>();
+  await recoverStaleTranslations(env);
   await refreshModels(env).catch((error) => console.error("Model refresh failed", error instanceof Error ? error.message : "Unknown provider error"));
   for (let count = 0; count < 1; count += 1) {
     const [job] = await rpc<CrawlJob[]>(env, "claim_crawl_job");
@@ -108,6 +109,20 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
     if (!job) break;
     await processTranslationJob(env, job, translationsByOwner).catch((error) => handleFailure(env, "translation_jobs", job.id, job.attempts, error));
   }
+}
+
+async function recoverStaleTranslations(env: Env) {
+  // A Worker can be terminated while an upstream SSE response is still open.
+  // Reclaiming it as queued causes the same full AI call to repeat forever.
+  // Fail closed instead; the reader exposes the error and requires an explicit
+  // retry, protecting both the reading flow and the daily token budget.
+  const cutoff = new Date(Date.now() - 3 * 60_000).toISOString();
+  const stale = await rest<Array<{ id: string; chapter_id: string }>>(env, `/rest/v1/translation_jobs?status=eq.running&locked_at=lt.${encodeURIComponent(cutoff)}&select=id,chapter_id&limit=12`);
+  const message = "Lượt dịch bị ngắt giữa chừng; không tự thử lại để tránh tốn token. Hãy bấm ‘Thử dịch lại’ khi sẵn sàng.";
+  await Promise.all(stale.map(async (job) => {
+    await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: message }) });
+    await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "failed", translation_progress: 0, translation_draft: null, translation_error: message }) });
+  }));
 }
 
 async function processCrawlJob(env: Env, job: CrawlJob) {
@@ -270,7 +285,14 @@ async function setTranslationChapterStatus(env: Env, jobId: string, status: "que
   const [job] = await rest<{ chapter_id: string }[]>(env, `/rest/v1/translation_jobs?id=eq.${jobId}&select=chapter_id`);
   if (job) await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: status, translation_error: errorMessage, translation_progress: 0, ...(status === "failed" ? { translation_draft: null } : {}) }) });
 }
-async function retry(env: Env, table: string, id: string, attempts: number, error: unknown) { const failed = attempts >= 4; const message = error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi."; const next = new Date(Date.now() + Math.min(60, 2 ** attempts) * 60_000).toISOString(); await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: failed ? "failed" : "queued", next_run_at: next, locked_at: null, error_message: message }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, failed ? "failed" : "queued", message); }
+async function retry(env: Env, table: string, id: string, _attempts: number, error: unknown) {
+  const message = error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi.";
+  // An upstream request may already have consumed the entire model call before
+  // timing out. Automatic retries multiply that cost and leave readers in a
+  // loop, so recovery is deliberately a user-controlled action only.
+  await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: message }) });
+  if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", message);
+}
 async function handleFailure(env: Env, table: string, id: string, attempts: number, error: unknown) { if (error instanceof NonRetriableError) { await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: error.message.slice(0, 500) }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", error.message); return; } return retry(env, table, id, attempts, error); }
 async function deferForBudget(env: Env, id: string) { const tomorrow = new Date(); tomorrow.setUTCHours(24, 5, 0, 0); await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: tomorrow.toISOString(), locked_at: null, error_message: "Đã chạm ngân sách AI hôm nay; tự thử lại ngày mai hoặc tăng giới hạn trong Settings." }) }); await setTranslationChapterStatus(env, id, "queued"); }
 async function deferForNextRun(env: Env, id: string, attempts: number) { await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: Math.max(0, attempts - 1), next_run_at: new Date(Date.now() + 4 * 60_000).toISOString(), locked_at: null, error_message: "Đã đạt số chương dịch cho lần chạy Worker này; sẽ tiếp tục ở lượt kế tiếp." }) }); await setTranslationChapterStatus(env, id, "queued"); }
