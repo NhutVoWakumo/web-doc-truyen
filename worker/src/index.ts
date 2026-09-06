@@ -31,6 +31,8 @@ Dịch đủ mọi câu, đoạn, thoại, tên riêng và chi tiết; không t�
 Văn tự nhiên, sắc sảo, đúng vai vế; dùng Hán-Việt nhất quán và không đảo thứ tự từ ghép: 神尸 = Thần Thi, 无头神尸 = Vô Đầu Thần Thi, 尸神 = Thi Thần, 剑魂 = Kiếm Hồn, 神尊 = Thần Tôn, 魔宗 = Ma Tông, 丹田 = Đan Điền.
 Không dùng Markdown, JSON, lời dẫn hoặc giải thích.`;
 
+const outputLanguageGuard = `Trước khi gửi từng phần, tự rà soát đầu ra: chỉ xuất tiếng Việt tự nhiên. Tuyệt đối không chép lại bất kỳ chữ Hán nào, kể cả tên người, địa danh, công pháp, câu thoại, chú thích hay trích dẫn. Hãy chuyển tên riêng sang Hán-Việt; nếu không chắc, vẫn phải phiên âm Hán-Việt thay vì để nguyên chữ Hán.`;
+
 const firstChunkFormat = `Trả theo đúng định dạng: dòng đầu là "TITLE: <tiêu đề Việt không kèm số chương>", sau đó một dòng trống, rồi phần nội dung dịch.`;
 const continuationChunkFormat = `Chỉ trả phần nội dung dịch nối tiếp. Không TITLE, không lặp lại phần trước.`;
 
@@ -211,8 +213,8 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // avoids the provider/proxy 504s seen with buffered responses.
   const priorTail = cursor > 0 ? chapter.translation_draft?.slice(-700) : null;
   const chunkInstruction = cursor === 0
-    ? `${firstChunkFormat}\n\nTiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceChunk}`
-    : `${continuationChunkFormat}${priorTail ? `\n\nĐoạn Việt ngay trước đó để giữ mạch văn (không lặp lại):\n${priorTail}` : ""}\n\nPhần gốc cần dịch tiếp:\n${sourceChunk}`;
+    ? `${firstChunkFormat}\n${outputLanguageGuard}\n\nTiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceChunk}`
+    : `${continuationChunkFormat}\n${outputLanguageGuard}${priorTail ? `\n\nĐoạn Việt ngay trước đó để giữ mạch văn (không lặp lại):\n${priorTail}` : ""}\n\nPhần gốc cần dịch tiếp:\n${sourceChunk}`;
   // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
   // checkpoint comfortably below that runtime ceiling; this remains genuine
   // SSE streaming, just in durable sub-chapter slices.
