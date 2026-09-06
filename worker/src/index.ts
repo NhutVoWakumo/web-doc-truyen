@@ -6,9 +6,6 @@ interface Env {
   SIGNUP_SECRET: string;
   CRAWL_BRIDGE_URL: string;
   CRAWL_BRIDGE_SECRET: string;
-  // Public worker URL is not a credential. It is used only to start the next
-  // short checkpoint after the previous one was safely persisted.
-  WORKER_RUN_URL?: string;
   AI_SAFETY_MODE?: string;
 }
 interface ScheduledEvent { readonly cron: string; readonly scheduledTime: number; }
@@ -354,9 +351,11 @@ async function setTranslationChapterStatus(env: Env, jobId: string, status: "que
 }
 
 async function wakeNextTranslationChunk(env: Env) {
-  if (!env.WORKER_RUN_URL || !env.CRAWL_BRIDGE_SECRET) return;
+  if (!env.CRAWL_BRIDGE_URL || !env.CRAWL_BRIDGE_SECRET) return;
   try {
-    await fetch(new URL("/run", env.WORKER_RUN_URL), {
+    // A direct Worker-to-self chain is eventually dropped by Cloudflare. The
+    // authenticated Vercel relay starts a fresh, independent Worker request.
+    await fetch(new URL("/api/internal/wake-worker", env.CRAWL_BRIDGE_URL), {
       method: "POST",
       headers: { "x-crawl-bridge-secret": env.CRAWL_BRIDGE_SECRET },
       signal: AbortSignal.timeout(5_000),
@@ -364,7 +363,7 @@ async function wakeNextTranslationChunk(env: Env) {
   } catch (error) {
     // The durable queued checkpoint will be claimed by the 5-minute cron if
     // self-wake is briefly unavailable; it is never retried as a full call.
-    console.error("Checkpoint wake failed", error instanceof Error ? error.message : "unknown error");
+    console.error("Checkpoint relay wake failed", error instanceof Error ? error.message : "unknown error");
   }
 }
 
