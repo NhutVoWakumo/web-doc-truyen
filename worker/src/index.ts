@@ -213,7 +213,10 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   const chunkInstruction = cursor === 0
     ? `${firstChunkFormat}\n\nTiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceChunk}`
     : `${continuationChunkFormat}${priorTail ? `\n\nĐoạn Việt ngay trước đó để giữ mạch văn (không lặp lại):\n${priorTail}` : ""}\n\nPhần gốc cần dịch tiếp:\n${sourceChunk}`;
-  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, signal: AbortSignal.timeout(45_000), body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 1600, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] }) });
+  // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
+  // checkpoint comfortably below that runtime ceiling; this remains genuine
+  // SSE streaming, just in durable sub-chapter slices.
+  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, signal: AbortSignal.timeout(25_000), body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 900, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] }) });
   if (!ai.ok) throw new Error(`AI provider HTTP ${ai.status}.`);
   const raw = await readOpenAIStream(ai, async (partial) => {
     const draft = cursor === 0 ? parseStreamingTranslation(partial).content : partial.trim();
@@ -243,10 +246,10 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
 }
 
 function nextSourceChunk(source: string, cursor: number) {
-  const end = Math.min(source.length, cursor + 1_800);
+  const end = Math.min(source.length, cursor + 600);
   if (end >= source.length) return source.slice(cursor);
   const breakpoint = Math.max(source.lastIndexOf("\n", end), source.lastIndexOf("。", end), source.lastIndexOf("！", end), source.lastIndexOf("？", end));
-  return source.slice(cursor, breakpoint > cursor + 1_200 ? breakpoint + 1 : end);
+  return source.slice(cursor, breakpoint > cursor + 300 ? breakpoint + 1 : end);
 }
 
 async function readOpenAIStream(response: Response, onProgress: (partial: string) => Promise<void>) {
@@ -278,7 +281,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? "";
     for (const line of lines) finished = consume(line) || finished;
-    if (content.length - lastReported >= 1500) { await onProgress(content); lastReported = content.length; }
+    if (content.length - lastReported >= 180) { await onProgress(content); lastReported = content.length; }
     if (done || finished) {
       if (finished && !done) await reader.cancel();
       break;
