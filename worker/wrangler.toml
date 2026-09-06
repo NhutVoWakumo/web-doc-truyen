@@ -5,6 +5,7 @@ preview_urls = false
 
 [vars]
 CRAWL_BRIDGE_URL = "https://web-doc-truyen-eta.vercel.app/api/internal/crawl"
+WORKER_RUN_URL = "https://tang-thu-cac-jobs.vominhnhut31102002.workers.dev"
 
 [observability]
 enabled = true

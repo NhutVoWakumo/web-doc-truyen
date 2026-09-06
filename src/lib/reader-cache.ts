@@ -19,6 +19,8 @@ export type ChapterDetail = ChapterSummary & {
   source_text: string | null;
   translated_text: string | null;
   translation_draft?: string | null;
+  translation_chunk_draft?: string | null;
+  translation_title?: string | null;
   translation_progress?: number | null;
   translation_error?: string | null;
 };

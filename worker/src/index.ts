@@ -6,6 +6,9 @@ interface Env {
   SIGNUP_SECRET: string;
   CRAWL_BRIDGE_URL: string;
   CRAWL_BRIDGE_SECRET: string;
+  // Public worker URL is not a credential. It is used only to start the next
+  // short checkpoint after the previous one was safely persisted.
+  WORKER_RUN_URL?: string;
   AI_SAFETY_MODE?: string;
 }
 interface ScheduledEvent { readonly cron: string; readonly scheduledTime: number; }
@@ -26,15 +29,22 @@ function safetyLimits(env: Env): SafetyLimits {
 const xianxiaPrompt = `Bạn dịch tiểu thuyết huyền huyễn/tu tiên Trung Quốc sang tiếng Việt như bản truyện đã biên tập.
 Dịch đủ mọi câu, đoạn, thoại, tên riêng và chi tiết; không tóm tắt hay thêm bớt. Không để sót bất kỳ chữ Hán nào.
 Văn tự nhiên, sắc sảo, đúng vai vế; dùng Hán-Việt nhất quán và không đảo thứ tự từ ghép: 神尸 = Thần Thi, 无头神尸 = Vô Đầu Thần Thi, 尸神 = Thi Thần, 剑魂 = Kiếm Hồn, 神尊 = Thần Tôn, 魔宗 = Ma Tông, 丹田 = Đan Điền.
-Trả theo đúng định dạng streaming này, không Markdown, không JSON: dòng đầu là "TITLE: <tiêu đề Việt không kèm số chương>", sau đó một dòng trống, rồi toàn bộ nội dung bản dịch.`;
+Không dùng Markdown, JSON, lời dẫn hoặc giải thích.`;
+
+const firstChunkFormat = `Trả theo đúng định dạng: dòng đầu là "TITLE: <tiêu đề Việt không kèm số chương>", sau đó một dòng trống, rồi phần nội dung dịch.`;
+const continuationChunkFormat = `Chỉ trả phần nội dung dịch nối tiếp. Không TITLE, không lặp lại phần trước.`;
 
 const hanzi = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 
-function validateTranslation(title: string, content: string, sourceText: string) {
-  if (hanzi.test(title) || hanzi.test(content)) throw new Error("AI còn để sót chữ Hán trong bản dịch. Bản nháp không được lưu.");
+function validateContent(content: string, sourceText: string) {
+  if (hanzi.test(content)) throw new Error("AI còn để sót chữ Hán trong bản dịch. Checkpoint không được lưu.");
   const sourceLength = sourceText.replace(/\s/g, "").length;
   const translationLength = content.replace(/\s/g, "").length;
-  if (sourceLength >= 500 && translationLength < sourceLength * 0.35) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Bản nháp không được lưu.");
+  if (sourceLength >= 500 && translationLength < sourceLength * 0.35) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Checkpoint không được lưu.");
+}
+
+function validateTitle(title: string) {
+  if (!title || hanzi.test(title)) throw new Error("AI trả tiêu đề chưa hợp lệ. Checkpoint không được lưu.");
 }
 
 function parseStreamingTranslation(value: string) {
@@ -102,12 +112,16 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
     if (!job) break;
     await processCrawlJob(env, job).catch((error) => handleFailure(env, "crawl_jobs", job.id, job.attempts, error));
   }
-  // Cloudflare invokes this Worker every 5 minutes. Each owner can choose 1–3
-  // translations per invocation; the Worker retains an absolute cap of 3.
-  for (let count = 0; count < Math.min(limits.maxTranslationsPerCron, maxTranslations); count += 1) {
+  // Exactly one upstream stream per Worker invocation. Checkpoints self-wake
+  // only after their DB write completes, so no execution owns a long chapter.
+  for (let count = 0; count < Math.min(1, limits.maxTranslationsPerCron, maxTranslations); count += 1) {
     const [job] = await rpc<TranslationJob[]>(env, "claim_translation_job");
     if (!job) break;
-    await processTranslationJob(env, job, translationsByOwner).catch((error) => handleFailure(env, "translation_jobs", job.id, job.attempts, error));
+    const continuation = await processTranslationJob(env, job, translationsByOwner).catch(async (error) => {
+      await handleFailure(env, "translation_jobs", job.id, job.attempts, error);
+      return false;
+    });
+    if (continuation) await wakeNextTranslationChunk(env);
   }
 }
 
@@ -121,7 +135,9 @@ async function recoverStaleTranslations(env: Env) {
   const message = "Lượt dịch bị ngắt giữa chừng; không tự thử lại để tránh tốn token. Hãy bấm ‘Thử dịch lại’ khi sẵn sàng.";
   await Promise.all(stale.map(async (job) => {
     await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: message }) });
-    await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "failed", translation_progress: 0, translation_draft: null, translation_error: message }) });
+    // Keep the completed checkpoint. A deliberate retry must resume at its
+    // cursor instead of paying to translate it again.
+    await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "failed", translation_chunk_draft: null, translation_error: message }) });
   }));
 }
 
@@ -152,17 +168,21 @@ async function processCrawlJob(env: Env, job: CrawlJob) {
   await done(env, "crawl_jobs", job.id);
 }
 
-async function processTranslationJob(env: Env, job: TranslationJob, translationsByOwner: Map<string, number>) {
+async function processTranslationJob(env: Env, job: TranslationJob, translationsByOwner: Map<string, number>): Promise<boolean> {
   const limits = safetyLimits(env);
-  const [chapter] = await rest<{ id: string; title: string; source_text: string | null; translated_text: string | null; book_id: string }[]>(env, `/rest/v1/chapters?id=eq.${job.chapter_id}&select=id,title,source_text,translated_text,book_id`);
+  const [chapter] = await rest<{ id: string; title: string; source_text: string | null; translated_text: string | null; translation_draft: string | null; translation_cursor: number | null; translation_title: string | null; book_id: string }[]>(env, `/rest/v1/chapters?id=eq.${job.chapter_id}&select=id,title,source_text,translated_text,translation_draft,translation_cursor,translation_title,book_id`);
   // A completed translation is immutable: never spend another request on it,
   // including when an old job survived a deploy or a worker retry.
   if (!chapter || chapter.translated_text) {
     if (chapter?.translated_text) await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "ready" }) });
-    return done(env, "translation_jobs", job.id);
+    await done(env, "translation_jobs", job.id);
+    return false;
   }
   if (!chapter.source_text) throw new NonRetriableError("Chương không có nội dung nguồn.");
   const sourceText = chapter.source_text;
+  const cursor = Math.max(0, chapter.translation_cursor ?? 0);
+  const sourceChunk = nextSourceChunk(sourceText, cursor);
+  if (!sourceChunk) throw new NonRetriableError("Không tìm thấy phần nội dung cần dịch.");
   if (sourceText.length > limits.charsPerChapter) throw new NonRetriableError("Chương quá dài so với giới hạn an toàn; không gọi AI.");
   const [book] = await rest<{ owner_id: string }[]>(env, `/rest/v1/books?id=eq.${chapter.book_id}&select=owner_id`);
   const [settings] = book ? await rest<{ ai_model: string | null; daily_request_limit: number | null; daily_input_char_limit: number | null; translations_per_cron: number | null }[]>(env, `/rest/v1/app_settings?owner_id=eq.${book.owner_id}&select=ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron`) : [];
@@ -171,34 +191,62 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   if (!model) throw new NonRetriableError("Model đã chọn không còn trong cache của provider.");
   const perRunLimit = clampLimit(settings.translations_per_cron, 1, 1, limits.maxTranslationsPerCron);
   const processed = translationsByOwner.get(book.owner_id) ?? 0;
-  if (processed >= perRunLimit) return deferForNextRun(env, job.id, job.attempts);
+  if (processed >= perRunLimit && cursor === 0) {
+    await deferForNextRun(env, job.id, job.attempts);
+    return false;
+  }
   translationsByOwner.set(book.owner_id, processed + 1);
-  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "translating", translation_progress: 1, translation_draft: null, translation_error: null }) });
+  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "translating", translation_progress: Math.max(1, Math.round((cursor / sourceText.length) * 100)), translation_chunk_draft: null, translation_error: null, ...(cursor === 0 ? { translation_draft: null, translation_title: null } : {}) }) });
   // The setting is user-adjustable, but the SQL RPC has absolute ceilings.
   // This remains authoritative even if a request or Worker configuration is bad.
   const requestLimit = clampLimit(settings.daily_request_limit, limits.requestsPerDay, 1, 500);
   const charLimit = clampLimit(settings.daily_input_char_limit, limits.charsPerDay, 1_000, 5_000_000);
-  const reserved = await rpc<boolean>(env, "reserve_ai_budget", { p_owner_id: book.owner_id, p_input_chars: sourceText.length, p_request_limit: requestLimit, p_char_limit: charLimit, p_chapter_limit: limits.charsPerChapter });
-  if (!reserved) return deferForBudget(env, job.id);
+  const reserved = await rpc<boolean>(env, "reserve_ai_budget", { p_owner_id: book.owner_id, p_input_chars: sourceChunk.length, p_request_limit: requestLimit, p_char_limit: charLimit, p_chapter_limit: limits.charsPerChapter });
+  if (!reserved) {
+    await deferForBudget(env, job.id);
+    return false;
+  }
   // Streaming makes the upstream connection start delivering data early. This
   // is materially more resilient than waiting for an entire long chapter and
   // avoids the provider/proxy 504s seen with buffered responses.
-  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, signal: AbortSignal.timeout(90_000), body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 3000, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: `Tiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceText}` }] }) });
+  const priorTail = cursor > 0 ? chapter.translation_draft?.slice(-700) : null;
+  const chunkInstruction = cursor === 0
+    ? `${firstChunkFormat}\n\nTiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceChunk}`
+    : `${continuationChunkFormat}${priorTail ? `\n\nĐoạn Việt ngay trước đó để giữ mạch văn (không lặp lại):\n${priorTail}` : ""}\n\nPhần gốc cần dịch tiếp:\n${sourceChunk}`;
+  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, signal: AbortSignal.timeout(45_000), body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 1600, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] }) });
   if (!ai.ok) throw new Error(`AI provider HTTP ${ai.status}.`);
   const raw = await readOpenAIStream(ai, async (partial) => {
-    const draft = parseStreamingTranslation(partial).content;
+    const draft = cursor === 0 ? parseStreamingTranslation(partial).content : partial.trim();
     if (!draft) return;
-    const estimated = Math.min(95, Math.max(2, Math.round((draft.length / Math.max(sourceText.length, 1)) * 85)));
-    await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_draft: draft, translation_progress: estimated }) });
+    const estimated = Math.min(95, Math.max(2, Math.round(((cursor + sourceChunk.length * 0.85) / sourceText.length) * 100)));
+    await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_chunk_draft: draft, translation_progress: estimated }) });
   });
   if (!raw) throw new Error("AI provider không trả bản dịch.");
-  const parsed = parseStreamingTranslation(raw);
-  const translatedTitle = parsed.title;
-  const translated = parsed.content;
-  if (!translatedTitle || !translated) throw new Error("AI trả thiếu tiêu đề hoặc nội dung bản dịch.");
-  validateTranslation(translatedTitle, translated, sourceText);
-  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ title: translatedTitle, translated_text: translated, translation_draft: null, translation_progress: 100, translation_error: null, translation_status: "ready" }) });
+  const parsed = cursor === 0 ? parseStreamingTranslation(raw) : { title: chapter.translation_title ?? "", content: raw.trim() };
+  if (!parsed.content) throw new Error("AI trả thiếu nội dung bản dịch.");
+  if (cursor === 0) validateTitle(parsed.title);
+  validateContent(parsed.content, sourceChunk);
+  const completed = [chapter.translation_draft, parsed.content].filter(Boolean).join("\n\n").trim();
+  const nextCursor = cursor + sourceChunk.length;
+  if (nextCursor < sourceText.length) {
+    await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_draft: completed, translation_chunk_draft: null, translation_cursor: nextCursor, translation_title: parsed.title, translation_progress: Math.min(95, Math.round((nextCursor / sourceText.length) * 100)) }) });
+    await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, error_message: null }) });
+    return true;
+  }
+  validateTitle(parsed.title);
+  validateContent(completed, sourceText);
+  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ title: parsed.title, translated_text: completed, translation_draft: null, translation_chunk_draft: null, translation_cursor: 0, translation_title: null, translation_progress: 100, translation_error: null, translation_status: "ready" }) });
   await done(env, "translation_jobs", job.id);
+  // The reader queues only N..N+2. Start the next queued chapter promptly,
+  // but in a fresh Worker event and never inside this completed stream.
+  return hasReadyTranslationJob(env);
+}
+
+function nextSourceChunk(source: string, cursor: number) {
+  const end = Math.min(source.length, cursor + 1_800);
+  if (end >= source.length) return source.slice(cursor);
+  const breakpoint = Math.max(source.lastIndexOf("\n", end), source.lastIndexOf("。", end), source.lastIndexOf("！", end), source.lastIndexOf("？", end));
+  return source.slice(cursor, breakpoint > cursor + 1_200 ? breakpoint + 1 : end);
 }
 
 async function readOpenAIStream(response: Response, onProgress: (partial: string) => Promise<void>) {
@@ -283,7 +331,27 @@ async function continueBackfill(env: Env, id: string, nextUrl: string) {
 }
 async function setTranslationChapterStatus(env: Env, jobId: string, status: "queued" | "failed", errorMessage: string | null = null) {
   const [job] = await rest<{ chapter_id: string }[]>(env, `/rest/v1/translation_jobs?id=eq.${jobId}&select=chapter_id`);
-  if (job) await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: status, translation_error: errorMessage, translation_progress: 0, ...(status === "failed" ? { translation_draft: null } : {}) }) });
+  if (job) await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: status, translation_error: errorMessage, ...(status === "failed" ? { translation_chunk_draft: null } : { translation_progress: 0 }) }) });
+}
+
+async function wakeNextTranslationChunk(env: Env) {
+  if (!env.WORKER_RUN_URL || !env.CRAWL_BRIDGE_SECRET) return;
+  try {
+    await fetch(new URL("/run", env.WORKER_RUN_URL), {
+      method: "POST",
+      headers: { "x-crawl-bridge-secret": env.CRAWL_BRIDGE_SECRET },
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch (error) {
+    // The durable queued checkpoint will be claimed by the 5-minute cron if
+    // self-wake is briefly unavailable; it is never retried as a full call.
+    console.error("Checkpoint wake failed", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
+async function hasReadyTranslationJob(env: Env) {
+  const rows = await rest<Array<{ id: string }>>(env, "/rest/v1/translation_jobs?status=eq.queued&next_run_at=lte.now()&select=id&limit=1");
+  return rows.length > 0;
 }
 async function retry(env: Env, table: string, id: string, _attempts: number, error: unknown) {
   const message = error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi.";

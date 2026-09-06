@@ -35,6 +35,9 @@ create table if not exists public.chapters (
   source_text text,
   translated_text text,
   translation_draft text,
+  translation_chunk_draft text,
+  translation_cursor integer not null default 0,
+  translation_title text,
   translation_progress integer not null default 0 check (translation_progress between 0 and 100),
   translation_error text,
   translation_status text not null default 'idle' check (translation_status in ('idle', 'queued', 'translating', 'ready', 'failed')),
@@ -46,6 +49,9 @@ alter table public.chapters alter column translation_status set default 'idle';
 alter table public.chapters drop constraint if exists chapters_translation_status_check;
 alter table public.chapters add constraint chapters_translation_status_check check (translation_status in ('idle', 'queued', 'translating', 'ready', 'failed'));
 alter table public.chapters add column if not exists translation_draft text;
+alter table public.chapters add column if not exists translation_chunk_draft text;
+alter table public.chapters add column if not exists translation_cursor integer not null default 0;
+alter table public.chapters add column if not exists translation_title text;
 alter table public.chapters add column if not exists translation_progress integer not null default 0;
 alter table public.chapters add column if not exists translation_error text;
 
@@ -208,8 +214,15 @@ create or replace function public.claim_translation_job()
 returns setof public.translation_jobs language plpgsql security definer set search_path = public as $$
 declare claimed public.translation_jobs;
 begin
-  update public.translation_jobs set status = 'queued', locked_at = null
-  where status = 'running' and locked_at < now() - interval '20 minutes';
+  -- A terminated Worker may have already spent an upstream streaming request.
+  -- Preserve its chapter checkpoint and require a deliberate user retry rather
+  -- than reclaiming it and accidentally replaying the same request.
+  update public.translation_jobs
+  set status = 'failed',
+      finished_at = now(),
+      locked_at = null,
+      error_message = 'Lượt dịch bị ngắt giữa chừng; checkpoint đã được giữ. Hãy bấm thử lại khi sẵn sàng.'
+  where status = 'running' and locked_at < now() - interval '3 minutes';
   select * into claimed from public.translation_jobs
   where status = 'queued' and next_run_at <= now()
   order by priority desc, created_at for update skip locked limit 1;

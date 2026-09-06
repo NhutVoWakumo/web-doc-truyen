@@ -207,7 +207,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     }
     const includeSource = chapter.translation_status !== "ready";
     const response = includeSource
-      ? await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,source_text,translated_text,translation_draft,translation_progress,translation_error").eq("id", chapter.id).single()
+      ? await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,source_text,translated_text,translation_draft,translation_chunk_draft,translation_title,translation_progress,translation_error").eq("id", chapter.id).single()
       : await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,translated_text").eq("id", chapter.id).single();
     const { data, error } = response;
     if (error || !data) {
@@ -413,7 +413,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
         <section key={current.id} className="reader-document">
           <div>
             <p className="reader-chapter-meta">Chương {current.chapter_number}</p>
-            <h1 className="reader-chapter-title">{cleanTitle(current.title)}</h1>
+            <h1 className="reader-chapter-title">{cleanTitle(renderedDetail?.translation_title ?? current.title)}</h1>
             <p className="reader-chapter-state">
               {translated
                 ? "Bản dịch AI"
@@ -443,7 +443,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
                   textWrap: "pretty",
                 }}
               >
-                {renderedDetail?.translated_text ?? renderedDetail?.translation_draft ?? renderedDetail?.source_text ?? "Chương này chưa có nội dung."}
+                {renderedDetail?.translated_text ?? joinDraft(renderedDetail?.translation_draft, renderedDetail?.translation_chunk_draft) ?? renderedDetail?.source_text ?? "Chương này chưa có nội dung."}
               </article>}
 
           {current.translation_status !== "ready" && renderedDetail?.translation_error && <p className="reader-notice">{renderedDetail.translation_error}</p>}
@@ -545,4 +545,9 @@ function NavButton({ disabled, click, right, children }: { disabled: boolean; cl
 
 function cleanTitle(value: string) {
   return value.replace(/^.*?第\s*\d+\s*章\s*/, "").replace(/^第\s*\d+\s*章\s*/, "");
+}
+
+function joinDraft(completed: string | null | undefined, current: string | null | undefined) {
+  const content = [completed, current].filter((value): value is string => Boolean(value?.trim())).join("\n\n").trim();
+  return content || null;
 }
