@@ -34,7 +34,9 @@ export async function crawlAndStore(database: Database, bookId: string, options:
       source_url: chapter.sourceUrl,
       source_text: chapter.sourceText,
       content_hash: chapter.contentHash,
-      translation_status: "queued",
+      // Crawling only stores source material. The reader creates the bounded
+      // N to N+2 translation window when the user approaches a chapter.
+      translation_status: "idle",
     })),
     { onConflict: "book_id,external_id", ignoreDuplicates: true },
   );

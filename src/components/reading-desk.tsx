@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, ArrowRight, GearSix, List, Minus, PictureInPicture, Plus, X } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowRight, Books, GearSix, List, Minus, PictureInPicture, Plus, X } from "@phosphor-icons/react";
 import { type Session } from "@supabase/supabase-js";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -36,7 +36,7 @@ const subscribeDocumentPiP = () => () => {};
 const documentPiPSnapshot = () => typeof window !== "undefined" && Boolean((window as Window & { documentPictureInPicture?: DocumentPiP }).documentPictureInPicture);
 const documentPiPServerSnapshot = () => false;
 
-export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNumber?: number | null }) {
+export function ReadingDesk({ initialChapterNumber = null, initialBookId = null }: { initialChapterNumber?: number | null; initialBookId?: string | null }) {
   const pathname = usePathname();
   const supabase = useMemo(() => getSupabaseBrowserClient(), []);
   const [session, setSession] = useState<Session | null>(null);
@@ -112,7 +112,8 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     let active = true;
     const timer = window.setTimeout(() => void (async () => {
       const userId = session.user.id;
-      const cached = readReaderCache(userId);
+      const cacheCandidate = readReaderCache(userId);
+      const cached = cacheCandidate && (!initialBookId || cacheCandidate.book.id === initialBookId) ? cacheCandidate : null;
       if (cached) {
         const preferredNumber = routeChapterNumber(pathnameRef.current) ?? initialChapterNumberRef.current ?? cached.currentNumber ?? cached.book.last_read_number;
         const selected = findChapter(cached.chapters, preferredNumber, cached.book.last_read_external_id);
@@ -127,20 +128,17 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
         setIndexLoading(true);
       }
 
-      const { data: bookData, error: bookError } = await supabase
-        .from("books")
-        .select("id,title,last_read_external_id,last_read_number")
-        .order("created_at")
-        .limit(1)
-        .single();
+      const selectedBookQuery = initialBookId
+        ? await supabase.from("books").select("id,title,last_read_external_id,last_read_number").eq("id", initialBookId).single()
+        : await supabase.from("books").select("id,title,last_read_external_id,last_read_number").order("created_at").limit(1).single();
       if (!active) return;
-      if (bookError || !bookData) {
-        setNotice(bookError?.message ?? "Không tìm thấy truyện.");
+      if (selectedBookQuery.error || !selectedBookQuery.data) {
+        setNotice(selectedBookQuery.error?.message ?? "Không tìm thấy truyện.");
         setIndexLoading(false);
         return;
       }
 
-      const selectedBook = bookData as Book;
+      const selectedBook = selectedBookQuery.data as Book;
       const { data: chapterData, error: chapterError } = await supabase
         .from("chapters")
         .select("id,external_id,chapter_number,title,translation_status,translation_progress,translation_error")
@@ -169,14 +167,14 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
       }
       setIndexLoading(false);
       rememberLibrary(userId, selectedBook, next, selected?.chapter_number ?? null);
-      if (selected) replaceReaderUrl(selected.chapter_number);
+      if (selected) replaceReaderUrl(selected.chapter_number, selectedBook.id);
     })(), 0);
 
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [session, supabase]);
+  }, [initialBookId, session, supabase]);
 
   useEffect(() => {
     const number = routeChapterNumber(pathname);
@@ -283,8 +281,8 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
 
   useEffect(() => {
     if (!current || !book || !session) return;
-    rememberCurrentChapter(session.user.id, current.chapter_number);
-    writeLastReaderPath(current.chapter_number);
+    rememberCurrentChapter(session.user.id, current.chapter_number, book.id);
+    writeLastReaderPath(current.chapter_number, book.id);
     void fetch(`/api/books/${book.id}/progress`, {
       method: "PUT",
       headers: headers(),
@@ -390,16 +388,17 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     setChapterId(chapter.id);
     setNotice(null);
     setMenu(false);
-    writeLastReaderPath(chapter.chapter_number);
-    window.history.pushState(null, "", chapterPath(chapter.chapter_number));
+    const nextPath = readerPath(chapter.chapter_number, book?.id ?? initialBookId);
+    writeLastReaderPath(chapter.chapter_number, book?.id ?? initialBookId);
+    window.history.pushState(null, "", nextPath);
     window.scrollTo({ top: 0, behavior: "auto" });
   }
 
   function preserveReaderPosition() {
     if (!session || !current) return;
     rememberChapterScrollPosition(session.user.id, current.id, window.scrollY);
-    rememberCurrentChapter(session.user.id, current.chapter_number);
-    writeLastReaderPath(current.chapter_number);
+    rememberCurrentChapter(session.user.id, current.chapter_number, book?.id ?? initialBookId);
+    writeLastReaderPath(current.chapter_number, book?.id ?? initialBookId);
   }
 
   async function openFloatingReader() {
@@ -470,6 +469,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
         <button aria-label="Mở mục lục" onClick={() => setMenu(true)} className="reader-icon-button"><List size={20} /></button>
         <p className="reader-topbar__title">{book?.title}</p>
         <span className="reader-topbar__actions">
+          <Link aria-label="Thư viện" href="/" onClick={preserveReaderPosition} className="reader-icon-button"><Books size={19} /></Link>
           {pipSupported && <button aria-label="Mở cửa sổ đọc nổi" title="Mở cửa sổ đọc nổi" onClick={() => void openFloatingReader()} className="reader-icon-button"><PictureInPicture size={19} /></button>}
           <Link aria-label="Cài đặt" href="/settings" onClick={preserveReaderPosition} className="reader-icon-button"><GearSix size={19} /></Link>
         </span>
@@ -649,10 +649,14 @@ function findChapter(chapters: ChapterSummary[], preferredNumber: number | null,
     ?? null;
 }
 
-function replaceReaderUrl(chapterNumber: number | null) {
+function readerPath(chapterNumber: number | null, bookId?: string | null) {
+  return bookId && chapterNumber ? `/books/${bookId}/chapters/${chapterNumber}` : chapterPath(chapterNumber);
+}
+
+function replaceReaderUrl(chapterNumber: number | null, bookId?: string | null) {
   if (!chapterNumber) return;
-  const next = chapterPath(chapterNumber);
-  writeLastReaderPath(chapterNumber);
+  const next = readerPath(chapterNumber, bookId);
+  writeLastReaderPath(chapterNumber, bookId);
   if (window.location.pathname !== next) window.history.replaceState(null, "", next);
 }
 

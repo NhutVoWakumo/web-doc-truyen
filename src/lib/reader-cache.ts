@@ -53,8 +53,9 @@ function scrollStorageKey(userId: string) {
   return `xian-reader:scroll:v1:${userId}`;
 }
 
-export function chapterPath(chapterNumber: number | null) {
-  return chapterNumber ? `/chapters/${chapterNumber}` : "/";
+export function chapterPath(chapterNumber: number | null, bookId?: string | null) {
+  if (!chapterNumber) return bookId ? `/books/${bookId}` : "/";
+  return bookId ? `/books/${bookId}/chapters/${chapterNumber}` : `/chapters/${chapterNumber}`;
 }
 
 export function readLastReaderPath() {
@@ -62,9 +63,9 @@ export function readLastReaderPath() {
   return window.localStorage.getItem(lastPathKey) ?? "/";
 }
 
-export function writeLastReaderPath(chapterNumber: number | null) {
+export function writeLastReaderPath(chapterNumber: number | null, bookId?: string | null) {
   if (typeof window === "undefined" || !chapterNumber) return;
-  window.localStorage.setItem(lastPathKey, chapterPath(chapterNumber));
+  window.localStorage.setItem(lastPathKey, chapterPath(chapterNumber, bookId));
   window.dispatchEvent(new Event("reader-path-change"));
 }
 
@@ -120,11 +121,11 @@ export function rememberLibrary(userId: string, book: Book, chapters: ChapterSum
   return next;
 }
 
-export function rememberCurrentChapter(userId: string, currentNumber: number | null) {
+export function rememberCurrentChapter(userId: string, currentNumber: number | null, bookId?: string | null) {
   const cache = readReaderCache(userId);
   if (!cache) return;
   persist({ ...cache, currentNumber, savedAt: Date.now() });
-  writeLastReaderPath(currentNumber);
+  writeLastReaderPath(currentNumber, bookId);
 }
 
 export function readCachedDetail(userId: string, chapterId: string) {
