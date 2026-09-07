@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, ArrowRight, GearSix, List, PictureInPicture, X } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowRight, GearSix, List, Minus, PictureInPicture, Plus, X } from "@phosphor-icons/react";
 import { type Session } from "@supabase/supabase-js";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -555,6 +555,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
           previous={chapters[currentIndex - 1]}
           next={chapters[currentIndex + 1]}
           preferences={preferences}
+          pipWindow={pipRoot.ownerDocument.defaultView!}
           onOpenChapter={openChapter}
           onClose={() => pipRoot.ownerDocument.defaultView?.close()}
         />,
@@ -564,25 +565,57 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   );
 }
 
-function FloatingReader({ chapter, detail, previous, next, preferences, onOpenChapter, onClose }: {
+function FloatingReader({ chapter, detail, previous, next, preferences, pipWindow, onOpenChapter, onClose }: {
   chapter: ChapterSummary;
   detail: ChapterDetail | null;
   previous?: ChapterSummary;
   next?: ChapterSummary;
   preferences: ReturnType<typeof readerPreferencesSnapshot>;
+  pipWindow: Window;
   onOpenChapter: (chapter: ChapterSummary) => void;
   onClose: () => void;
 }) {
+  const [pipWidth, setPipWidth] = useState(() => pipWindow.innerWidth);
+  const [manualFontSize, setManualFontSize] = useState<number | null>(() => readPipFontSize());
+  useEffect(() => {
+    const syncWidth = () => setPipWidth(pipWindow.innerWidth);
+    pipWindow.addEventListener("resize", syncWidth);
+    return () => pipWindow.removeEventListener("resize", syncWidth);
+  }, [pipWindow]);
+  const autoFontSize = scalePipFont(preferences.fontSize, pipWidth);
+  const fontSize = manualFontSize ?? autoFontSize;
+  const changeFontSize = (next: number) => {
+    const value = Math.min(22, Math.max(13, next));
+    setManualFontSize(value);
+    window.localStorage.setItem("xian-reader:pip-font-size:v1", String(value));
+  };
+  const resetFontSize = () => {
+    setManualFontSize(null);
+    window.localStorage.removeItem("xian-reader:pip-font-size:v1");
+  };
   const content = detail?.translated_text ?? joinDraft(detail?.translation_draft, detail?.translation_chunk_draft) ?? detail?.source_text ?? "Đang tải nội dung chương…";
   return <main className="reader-pip">
-    <header className="reader-pip__topbar"><span>Chương {chapter.chapter_number}</span><button onClick={onClose} aria-label="Đóng cửa sổ nổi"><X size={18} /></button></header>
+    <header className="reader-pip__topbar"><span>Chương {chapter.chapter_number}</span><span className="reader-pip__tools"><button disabled={fontSize <= 13} onClick={() => changeFontSize(fontSize - 1)} aria-label="Giảm cỡ chữ cửa sổ nổi"><Minus size={15} /></button><button onClick={resetFontSize} aria-label="Tự động chỉnh cỡ chữ theo cửa sổ" className={manualFontSize === null ? "is-auto" : ""}>A<span>{fontSize}</span></button><button disabled={fontSize >= 22} onClick={() => changeFontSize(fontSize + 1)} aria-label="Tăng cỡ chữ cửa sổ nổi"><Plus size={15} /></button><button onClick={onClose} aria-label="Đóng cửa sổ nổi"><X size={18} /></button></span></header>
     <section className="reader-pip__document">
       <h1>{cleanTitle(detail?.translation_title ?? chapter.title)}</h1>
       {chapter.translation_status === "translating" && <p className="reader-pip__state">Đang dịch — {detail?.translation_progress ?? chapter.translation_progress ?? 1}%</p>}
-      <article className="reader-pip__content whitespace-pre-line" style={{ fontFamily: readerFontStack(preferences.font), fontSize: `${preferences.fontSize}px` }}>{content}</article>
+      <article className="reader-pip__content whitespace-pre-line" style={{ fontFamily: readerFontStack(preferences.font), fontSize: `${fontSize}px` }}>{content}</article>
       <nav className="reader-pip__nav"><button disabled={!previous} onClick={() => previous && onOpenChapter(previous)}><ArrowLeft size={17} /> Trước</button><button disabled={!next} onClick={() => next && onOpenChapter(next)}>Sau <ArrowRight size={17} /></button></nav>
     </section>
   </main>;
+}
+
+function scalePipFont(fullscreenSize: number, pipWidth: number) {
+  return Math.min(20, Math.max(14, Math.round(fullscreenSize * Math.min(1, pipWidth / 600))));
+}
+
+function readPipFontSize() {
+  try {
+    const value = Number(window.localStorage.getItem("xian-reader:pip-font-size:v1"));
+    return Number.isFinite(value) && value >= 13 && value <= 22 ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 function routeChapterNumber(pathname: string) {

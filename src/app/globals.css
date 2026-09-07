@@ -133,11 +133,15 @@ button, input, select { font: inherit; }
 .reader-pip-body { margin: 0; background: var(--reader-paper); color: var(--reader-ink); }
 .reader-pip { min-height: 100dvh; background: var(--reader-paper); color: var(--reader-ink); font-family: var(--font-reader-ui); }
 .reader-pip__topbar { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; min-height: 3rem; padding: 0 var(--space-md); border-bottom: 1px solid var(--reader-rule); background: var(--reader-paper-overlay); color: var(--reader-muted); font-size: .75rem; }
+.reader-pip__tools { display: flex; align-items: center; gap: .3rem; }
 .reader-pip__topbar button { display: grid; place-items: center; width: 2rem; height: 2rem; border: 1px solid var(--reader-rule); border-radius: 999px; color: var(--reader-muted); }
+.reader-pip__topbar button:disabled { opacity: .35; }
+.reader-pip__topbar button.is-auto { border-color: var(--reader-accent); color: var(--reader-accent); }
+.reader-pip__topbar button span { display: block; margin-top: -0.2rem; font-size: .5rem; line-height: 1; }
 .reader-pip__document { width: min(100%, 42rem); margin: 0 auto; padding: var(--space-xl) var(--space-lg) var(--space-2xl); }
 .reader-pip__document h1 { margin: 0; color: var(--reader-ink); font-size: clamp(1.35rem, 5vw, 2rem); line-height: 1.2; text-align: center; }
 .reader-pip__state { margin: var(--space-sm) 0 0; color: var(--reader-warning); font-size: .75rem; text-align: center; }
-.reader-pip__content { margin-top: var(--space-xl); color: var(--reader-copy); line-height: 2; text-wrap: pretty; }
+.reader-pip__content { margin-top: var(--space-xl); color: var(--reader-copy); line-height: 1.9; text-wrap: pretty; }
 .reader-pip__nav { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-sm); margin-top: var(--space-2xl); padding-top: var(--space-lg); border-top: 1px solid var(--reader-rule); }
 .reader-pip__nav button { display: flex; align-items: center; justify-content: center; gap: var(--space-xs); min-height: 2.75rem; border: 1px solid var(--reader-rule); border-radius: var(--radius-sm); color: var(--reader-copy); font-size: .8125rem; }
 .reader-pip__nav button:disabled { opacity: .35; }
