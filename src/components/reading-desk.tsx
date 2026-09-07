@@ -5,7 +5,7 @@ import { type Session } from "@supabase/supabase-js";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createPortal } from "react-dom";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import {
   chapterPath,
@@ -119,6 +119,9 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
         setBook(cached.book);
         setChapters(cached.chapters);
         setChapterId(selected?.id ?? null);
+        const cachedDetail = selected ? readCachedDetail(userId, selected.id) : null;
+        setDetail(cachedDetail);
+        setContentLoading(!cachedDetail);
         setIndexLoading(false);
       } else {
         setIndexLoading(true);
@@ -157,6 +160,13 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
       setBook(selectedBook);
       setChapters(next);
       setChapterId(selected?.id ?? null);
+      if (selected) {
+        const cachedDetail = readCachedDetail(userId, selected.id);
+        if (cachedDetail) {
+          setDetail(cachedDetail);
+          setContentLoading(false);
+        }
+      }
       setIndexLoading(false);
       rememberLibrary(userId, selectedBook, next, selected?.chapter_number ?? null);
       if (selected) replaceReaderUrl(selected.chapter_number);
@@ -244,12 +254,14 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     return () => window.clearTimeout(timer);
   }, [current, loadChapterDetail]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!session || !current || detail?.id !== current.id || restoredChapterRef.current === current.id) return;
     restoredChapterRef.current = current.id;
     const position = readChapterScrollPosition(session.user.id, current.id);
-    const frame = window.requestAnimationFrame(() => window.scrollTo({ top: position, behavior: "auto" }));
-    return () => window.cancelAnimationFrame(frame);
+    // The detail is already mounted (normally from the local reader cache), so
+    // restore before paint rather than letting browser scroll restoration flash
+    // at the beginning of the document first.
+    window.scrollTo({ top: position, behavior: "auto" });
   }, [current, detail?.id, session]);
 
   useEffect(() => {
@@ -383,6 +395,13 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     window.scrollTo({ top: 0, behavior: "auto" });
   }
 
+  function preserveReaderPosition() {
+    if (!session || !current) return;
+    rememberChapterScrollPosition(session.user.id, current.id, window.scrollY);
+    rememberCurrentChapter(session.user.id, current.chapter_number);
+    writeLastReaderPath(current.chapter_number);
+  }
+
   async function openFloatingReader() {
     const pip = (window as Window & { documentPictureInPicture?: DocumentPiP }).documentPictureInPicture;
     if (!pip || !current) return;
@@ -452,7 +471,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
         <p className="reader-topbar__title">{book?.title}</p>
         <span className="reader-topbar__actions">
           {pipSupported && <button aria-label="Mở cửa sổ đọc nổi" title="Mở cửa sổ đọc nổi" onClick={() => void openFloatingReader()} className="reader-icon-button"><PictureInPicture size={19} /></button>}
-          <Link aria-label="Cài đặt" href="/settings" onClick={() => writeLastReaderPath(current?.chapter_number ?? null)} className="reader-icon-button"><GearSix size={19} /></Link>
+          <Link aria-label="Cài đặt" href="/settings" onClick={preserveReaderPosition} className="reader-icon-button"><GearSix size={19} /></Link>
         </span>
       </header>
       <div className="reader-progress" aria-hidden="true"><span style={{ transform: `scaleX(${readingProgress / 100})` }} /></div>
