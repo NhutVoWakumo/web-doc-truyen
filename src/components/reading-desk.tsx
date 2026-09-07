@@ -1,9 +1,10 @@
 "use client";
 
-import { ArrowLeft, ArrowRight, GearSix, List, X } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowRight, GearSix, List, PictureInPicture, X } from "@phosphor-icons/react";
 import { type Session } from "@supabase/supabase-js";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { createPortal } from "react-dom";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import {
@@ -30,6 +31,10 @@ import {
 import { getSupabaseBrowserClient } from "@/lib/supabase-browser";
 
 type TranslationResult = { state: "ready" | "queued" | "translating"; message: string; chapterIds?: string[] };
+type DocumentPiP = { requestWindow: (options?: { width?: number; height?: number }) => Promise<Window> };
+const subscribeDocumentPiP = () => () => {};
+const documentPiPSnapshot = () => typeof window !== "undefined" && Boolean((window as Window & { documentPictureInPicture?: DocumentPiP }).documentPictureInPicture);
+const documentPiPServerSnapshot = () => false;
 
 export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNumber?: number | null }) {
   const pathname = usePathname();
@@ -50,6 +55,8 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   const [prefetchCycle, setPrefetchCycle] = useState(0);
   const [pageVisible, setPageVisible] = useState(true);
   const [readingProgress, setReadingProgress] = useState(0);
+  const [pipRoot, setPipRoot] = useState<HTMLElement | null>(null);
+  const pipSupported = useSyncExternalStore(subscribeDocumentPiP, documentPiPSnapshot, documentPiPServerSnapshot);
   const preferences = useSyncExternalStore(subscribeReaderPreferences, readerPreferencesSnapshot, readerPreferencesServerSnapshot);
   const chapterIdRef = useRef<string | null>(null);
   const pathnameRef = useRef(pathname);
@@ -59,6 +66,7 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
   const activeChapterRef = useRef<HTMLButtonElement | null>(null);
   const restoredChapterRef = useRef<string | null>(null);
   const scrollSaveTimer = useRef<number | null>(null);
+  const pipWindowRef = useRef<Window | null>(null);
 
   useEffect(() => {
     pathnameRef.current = pathname;
@@ -82,6 +90,11 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     });
     return () => data.subscription.unsubscribe();
   }, [supabase]);
+
+  useEffect(() => () => {
+    const pipWindow = pipWindowRef.current;
+    if (pipWindow && !pipWindow.closed) pipWindow.close();
+  }, []);
 
   useEffect(() => {
     chapterIdRef.current = chapterId;
@@ -370,6 +383,38 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
     window.scrollTo({ top: 0, behavior: "auto" });
   }
 
+  async function openFloatingReader() {
+    const pip = (window as Window & { documentPictureInPicture?: DocumentPiP }).documentPictureInPicture;
+    if (!pip || !current) return;
+    const existing = pipRoot?.ownerDocument.defaultView;
+    if (existing && !existing.closed) {
+      existing.focus();
+      return;
+    }
+    try {
+      const pipWindow = await pip.requestWindow({ width: 470, height: 720 });
+      pipWindowRef.current = pipWindow;
+      // Style links are copied instead of serializing the reader content. The
+      // portal below stays in this React tree, so chapter and preferences keep
+      // synchronizing in both directions without a second data session.
+      for (const node of Array.from(document.head.querySelectorAll('link[rel="stylesheet"], style'))) {
+        pipWindow.document.head.appendChild(node.cloneNode(true));
+      }
+      pipWindow.document.title = "Tàng Thư Các — Cửa sổ đọc";
+      pipWindow.document.body.className = "reader-pip-body";
+      const root = pipWindow.document.createElement("div");
+      root.className = "reader-pip-root";
+      pipWindow.document.body.appendChild(root);
+      pipWindow.addEventListener("pagehide", () => {
+        pipWindowRef.current = null;
+        setPipRoot((value) => value === root ? null : value);
+      }, { once: true });
+      setPipRoot(root);
+    } catch (error) {
+      setNotice(error instanceof Error ? "Không thể mở cửa sổ nổi." : "Không thể mở cửa sổ nổi.");
+    }
+  }
+
   async function login() {
     if (!supabase) return;
     setBusy(true);
@@ -405,7 +450,10 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
       <header className="reader-topbar">
         <button aria-label="Mở mục lục" onClick={() => setMenu(true)} className="reader-icon-button"><List size={20} /></button>
         <p className="reader-topbar__title">{book?.title}</p>
-        <Link aria-label="Cài đặt" href="/settings" onClick={() => writeLastReaderPath(current?.chapter_number ?? null)} className="reader-icon-button"><GearSix size={19} /></Link>
+        <span className="reader-topbar__actions">
+          {pipSupported && <button aria-label="Mở cửa sổ đọc nổi" title="Mở cửa sổ đọc nổi" onClick={() => void openFloatingReader()} className="reader-icon-button"><PictureInPicture size={19} /></button>}
+          <Link aria-label="Cài đặt" href="/settings" onClick={() => writeLastReaderPath(current?.chapter_number ?? null)} className="reader-icon-button"><GearSix size={19} /></Link>
+        </span>
       </header>
       <div className="reader-progress" aria-hidden="true"><span style={{ transform: `scaleX(${readingProgress / 100})` }} /></div>
 
@@ -500,8 +548,41 @@ export function ReadingDesk({ initialChapterNumber = null }: { initialChapterNum
           </aside>
         </div>
       )}
+      {pipRoot && current && createPortal(
+        <FloatingReader
+          chapter={current}
+          detail={renderedDetail}
+          previous={chapters[currentIndex - 1]}
+          next={chapters[currentIndex + 1]}
+          preferences={preferences}
+          onOpenChapter={openChapter}
+          onClose={() => pipRoot.ownerDocument.defaultView?.close()}
+        />,
+        pipRoot,
+      )}
     </main>
   );
+}
+
+function FloatingReader({ chapter, detail, previous, next, preferences, onOpenChapter, onClose }: {
+  chapter: ChapterSummary;
+  detail: ChapterDetail | null;
+  previous?: ChapterSummary;
+  next?: ChapterSummary;
+  preferences: ReturnType<typeof readerPreferencesSnapshot>;
+  onOpenChapter: (chapter: ChapterSummary) => void;
+  onClose: () => void;
+}) {
+  const content = detail?.translated_text ?? joinDraft(detail?.translation_draft, detail?.translation_chunk_draft) ?? detail?.source_text ?? "Đang tải nội dung chương…";
+  return <main className="reader-pip">
+    <header className="reader-pip__topbar"><span>Chương {chapter.chapter_number}</span><button onClick={onClose} aria-label="Đóng cửa sổ nổi"><X size={18} /></button></header>
+    <section className="reader-pip__document">
+      <h1>{cleanTitle(detail?.translation_title ?? chapter.title)}</h1>
+      {chapter.translation_status === "translating" && <p className="reader-pip__state">Đang dịch — {detail?.translation_progress ?? chapter.translation_progress ?? 1}%</p>}
+      <article className="reader-pip__content whitespace-pre-line" style={{ fontFamily: readerFontStack(preferences.font), fontSize: `${preferences.fontSize}px` }}>{content}</article>
+      <nav className="reader-pip__nav"><button disabled={!previous} onClick={() => previous && onOpenChapter(previous)}><ArrowLeft size={17} /> Trước</button><button disabled={!next} onClick={() => next && onOpenChapter(next)}>Sau <ArrowRight size={17} /></button></nav>
+    </section>
+  </main>;
 }
 
 function routeChapterNumber(pathname: string) {
