@@ -133,6 +133,7 @@ create table if not exists public.app_settings (
 alter table public.app_settings add column if not exists daily_request_limit integer not null default 12;
 alter table public.app_settings add column if not exists daily_input_char_limit integer not null default 120000;
 alter table public.app_settings add column if not exists translations_per_cron integer not null default 1;
+alter table public.app_settings drop constraint if exists app_settings_translations_per_cron_check;
 do $$ begin
   alter table public.app_settings add constraint app_settings_daily_request_limit_check check (daily_request_limit between 1 and 500);
 exception when duplicate_object then null;
@@ -155,12 +156,13 @@ create table if not exists public.provider_models (
 -- The hard limits here are deliberately conservative for a single personal reader.
 create table if not exists public.ai_daily_usage (
   owner_id uuid not null references auth.users(id) on delete cascade,
-  usage_date date not null default current_date,
+  usage_date date not null default (timezone('Asia/Ho_Chi_Minh', now()))::date,
   request_count integer not null default 0 check (request_count >= 0),
   input_chars integer not null default 0 check (input_chars >= 0),
   created_at timestamptz not null default now(),
   primary key (owner_id, usage_date)
 );
+alter table public.ai_daily_usage alter column usage_date set default (timezone('Asia/Ho_Chi_Minh', now()))::date;
 
 alter table public.books enable row level security;
 alter table public.chapters enable row level security;
@@ -246,7 +248,7 @@ begin
   if p_input_chars < 1 or p_input_chars > least(greatest(p_chapter_limit, 1), 100000) then return false; end if;
   if p_request_limit < 1 or p_request_limit > 500 or p_char_limit < p_input_chars or p_char_limit > 5000000 then return false; end if;
   insert into public.ai_daily_usage as usage (owner_id, usage_date, request_count, input_chars)
-  values (p_owner_id, current_date, 1, p_input_chars)
+  values (p_owner_id, timezone('Asia/Ho_Chi_Minh', now())::date, 1, p_input_chars)
   on conflict (owner_id, usage_date) do update
     set request_count = usage.request_count + 1,
         input_chars = usage.input_chars + p_input_chars

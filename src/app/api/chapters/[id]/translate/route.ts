@@ -18,7 +18,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     const isWindowRequest = Array.isArray(payload.windowChapterIds);
     const isManualRetry = payload.manualRetry === true;
     if (!isWindowRequest && (chapter.translated_text || chapter.translation_status === "ready")) return NextResponse.json({ state: "ready", chapterIds: [], message: "Chương này đã dịch xong." });
-    if (!isWindowRequest && chapter.translation_status === "translating") return NextResponse.json({ state: "translating", chapterIds: [chapter.id], message: "Chương này đang được dịch." });
+    if (!isWindowRequest && chapter.translation_status === "translating" && !isManualRetry) return NextResponse.json({ state: "translating", chapterIds: [chapter.id], message: "Chương này đang được dịch." });
 
     const database = serviceDatabase();
     const requestedIds = Array.isArray(payload.windowChapterIds)
@@ -35,10 +35,25 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
 
     const { data: activeJobs, error: activeJobsError } = await database
       .from("translation_jobs")
-      .select("id,chapter_id,status,chapters!inner(book_id)")
+      .select("id,chapter_id,status,locked_at,error_message,chapters!inner(book_id)")
       .eq("chapters.book_id", chapter.book_id)
       .in("status", ["queued", "running"]);
     if (activeJobsError) throw activeJobsError;
+    // An explicit reader action can rescue a checkpoint after the Worker has
+    // stopped. It never restarts a fresh running stream: only queued jobs, or
+    // a lock older than the Worker stale cutoff, are returned to the queue.
+    const staleBefore = Date.now() - 3 * 60_000;
+    const recoverableJobs = isManualRetry
+      ? (activeJobs ?? []).filter((job) => requestedIds.includes(job.chapter_id) && (job.status === "queued" || (job.status === "running" && job.locked_at && new Date(job.locked_at).getTime() < staleBefore)))
+      : [];
+    if (recoverableJobs.length) {
+      const recoveredIds = recoverableJobs.map((job) => job.id);
+      const recoveredChapterIds = recoverableJobs.map((job) => job.chapter_id);
+      const { error: recoverError } = await database.from("translation_jobs").update({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, finished_at: null, error_message: null }).in("id", recoveredIds);
+      if (recoverError) throw recoverError;
+      const { error: chapterRecoverError } = await database.from("chapters").update({ translation_status: "queued", translation_error: null, translation_chunk_draft: null }).in("id", recoveredChapterIds).is("translated_text", null);
+      if (chapterRecoverError) throw chapterRecoverError;
+    }
     const queuedOutsideWindow = (activeJobs ?? []).filter((job) => job.status === "queued" && !requestedIds.includes(job.chapter_id));
     if (queuedOutsideWindow.length) {
       const cancelledIds = queuedOutsideWindow.map((job) => job.id);
@@ -49,7 +64,9 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       if (idleError) throw idleError;
     }
 
-    const activeByChapter = new Map((activeJobs ?? []).filter((job) => requestedIds.includes(job.chapter_id)).map((job) => [job.chapter_id, job.status]));
+    const recoveredJobIds = new Set(recoverableJobs.map((job) => job.id));
+    const recoveredChapterIds = new Set(recoverableJobs.map((job) => job.chapter_id));
+    const activeByChapter = new Map((activeJobs ?? []).filter((job) => requestedIds.includes(job.chapter_id)).map((job) => [job.chapter_id, recoveredJobIds.has(job.id) ? "queued" : job.status]));
     const chapterById = new Map(windowChapters.map((item) => [item.id, item]));
     const orderedWindow = requestedIds.flatMap((chapterId) => {
       const item = chapterById.get(chapterId);
@@ -58,7 +75,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     // A failed provider request must be visible and stable. Never silently
     // requeue it from reader prefetch; only the explicit retry button carries
     // manualRetry and is allowed to spend another AI request.
-    const eligible = orderedWindow.filter((item) => item.source_text && !item.translated_text && item.translation_status !== "translating" && (item.translation_status !== "failed" || isManualRetry));
+    const eligible = orderedWindow.filter((item) => item.source_text && !item.translated_text && (item.translation_status !== "translating" || recoveredChapterIds.has(item.id)) && (item.translation_status !== "failed" || isManualRetry));
     const toQueue = eligible.filter((item) => !activeByChapter.has(item.id));
     const failedIds = isManualRetry ? toQueue.filter((item) => item.translation_status === "failed").map((item) => item.id) : [];
     if (failedIds.length) {
@@ -94,7 +111,8 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       await database.from("translation_jobs").update({ priority }).eq("chapter_id", chapterId).eq("status", "queued");
     }));
     await triggerWorker();
-    return NextResponse.json({ state: activeByChapter.get(chapter.id) === "running" ? "translating" : "queued", chapterIds: queuedChapterIds, message: "Đã giữ cửa sổ dịch N đến N+2." });
+    const chapterWasRecovered = recoveredChapterIds.has(chapter.id);
+    return NextResponse.json({ state: activeByChapter.get(chapter.id) === "running" ? "translating" : "queued", chapterIds: queuedChapterIds, message: chapterWasRecovered ? "Đã khôi phục checkpoint và đánh thức hàng dịch." : "Đã giữ cửa sổ dịch N đến N+2." });
 
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể dịch chương." }, { status: 400 });

@@ -115,6 +115,9 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
   }
   // Exactly one upstream stream per Worker invocation. Checkpoints self-wake
   // only after their DB write completes, so no execution owns a long chapter.
+  // One upstream stream per Worker event is intentional. A second 25-second
+  // stream can make Cloudflare terminate the first event and lose its live
+  // ownership. The reader/relay immediately starts the next checkpoint.
   for (let count = 0; count < Math.min(1, limits.maxTranslationsPerCron, maxTranslations); count += 1) {
     const [job] = await rpc<TranslationJob[]>(env, "claim_translation_job");
     if (!job) break;
@@ -347,7 +350,7 @@ async function continueBackfill(env: Env, id: string, nextUrl: string) {
 }
 async function setTranslationChapterStatus(env: Env, jobId: string, status: "queued" | "failed", errorMessage: string | null = null) {
   const [job] = await rest<{ chapter_id: string }[]>(env, `/rest/v1/translation_jobs?id=eq.${jobId}&select=chapter_id`);
-  if (job) await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: status, translation_error: errorMessage, ...(status === "failed" ? { translation_chunk_draft: null } : { translation_progress: 0 }) }) });
+  if (job) await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: status, translation_error: errorMessage, ...(status === "failed" ? { translation_chunk_draft: null } : {}) }) });
 }
 
 async function wakeNextTranslationChunk(env: Env) {
@@ -380,6 +383,6 @@ async function retry(env: Env, table: string, id: string, _attempts: number, err
   if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", message);
 }
 async function handleFailure(env: Env, table: string, id: string, attempts: number, error: unknown) { if (error instanceof NonRetriableError) { await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: error.message.slice(0, 500) }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", error.message); return; } return retry(env, table, id, attempts, error); }
-async function deferForBudget(env: Env, id: string) { const tomorrow = new Date(); tomorrow.setUTCHours(24, 5, 0, 0); await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: tomorrow.toISOString(), locked_at: null, error_message: "Đã chạm ngân sách AI hôm nay; tự thử lại ngày mai hoặc tăng giới hạn trong Settings." }) }); await setTranslationChapterStatus(env, id, "queued"); }
-async function deferForNextRun(env: Env, id: string, attempts: number) { await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: Math.max(0, attempts - 1), next_run_at: new Date(Date.now() + 4 * 60_000).toISOString(), locked_at: null, error_message: "Đã đạt số chương dịch cho lần chạy Worker này; sẽ tiếp tục ở lượt kế tiếp." }) }); await setTranslationChapterStatus(env, id, "queued"); }
+async function deferForBudget(env: Env, id: string) { const tomorrow = new Date(); tomorrow.setUTCHours(24, 5, 0, 0); const message = "Đã chạm ngân sách AI hôm nay; tăng giới hạn trong Settings để tiếp tục ngay, hoặc chờ ngày mai."; await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: tomorrow.toISOString(), locked_at: null, error_message: message }) }); await setTranslationChapterStatus(env, id, "queued", message); }
+async function deferForNextRun(env: Env, id: string, attempts: number) { const message = "Đã đạt số chương dịch cho lần chạy Worker này; sẽ tiếp tục ở lượt kế tiếp."; await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: Math.max(0, attempts - 1), next_run_at: new Date(Date.now() + 4 * 60_000).toISOString(), locked_at: null, error_message: message }) }); await setTranslationChapterStatus(env, id, "queued", message); }
 function json(value: unknown, status = 200) { return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } }); }

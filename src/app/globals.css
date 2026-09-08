@@ -104,6 +104,7 @@ button, input, select { font: inherit; }
 .reader-nav-button:active { transform: translateY(1px); }
 .reader-nav-button:disabled { color: var(--reader-faint); opacity: 0.55; }
 .reader-notice { margin-top: var(--space-lg); color: var(--reader-warning); font-size: 0.875rem; text-align: center; }
+.reader-recovery-hint { max-width: 42rem; margin: var(--space-md) auto 0; color: var(--reader-muted); font-size: .75rem; line-height: 1.5; text-align: center; }
 
 .reader-scrim { position: fixed; inset: 0; z-index: var(--z-modal); background: var(--reader-paper-overlay); animation: reader-fade-in var(--dur-short) var(--ease-out); }
 .reader-drawer { position: absolute; inset: 0 0 0 auto; display: flex; width: min(100%, 25rem); flex-direction: column; background: var(--reader-paper-raised); box-shadow: -1.5rem 0 3rem var(--reader-shadow-drawer); animation: reader-drawer-in var(--dur-long) var(--ease-out); }

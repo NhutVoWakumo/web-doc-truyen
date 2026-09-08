@@ -152,8 +152,9 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       }
 
       const next = (chapterData ?? []) as ChapterSummary[];
-      const currentNumber = next.find((chapter) => chapter.id === chapterIdRef.current)?.chapter_number ?? null;
-      const preferredNumber = routeChapterNumber(window.location.pathname) ?? initialChapterNumberRef.current ?? currentNumber ?? cached?.currentNumber ?? selectedBook.last_read_number;
+      // The server resume point wins over a possibly stale local cache. This
+      // prevents an older tab or cached library snapshot from jumping back.
+      const preferredNumber = routeChapterNumber(window.location.pathname) ?? initialChapterNumberRef.current ?? selectedBook.last_read_number ?? cached?.currentNumber ?? null;
       const selected = findChapter(next, preferredNumber, selectedBook.last_read_external_id);
       setBook(selectedBook);
       setChapters(next);
@@ -447,7 +448,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     setBusy(true);
     setNotice(null);
     try {
-      const result = await requestTranslation(current, undefined, true);
+      const result = await requestTranslation(current, chapters.slice(Math.max(0, currentIndex), Math.max(0, currentIndex) + 3).map((chapter) => chapter.id), true);
       setNotice(result.message);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Không thể xếp chương vào hàng đợi dịch.");
@@ -514,6 +515,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
               </article>}
 
           {current.translation_status !== "ready" && renderedDetail?.translation_error && <p className="reader-notice">{renderedDetail.translation_error}</p>}
+          {current.translation_status === "translating" && <p className="reader-recovery-hint">Nếu tiến độ không đổi quá 3 phút, mở mục lục và bấm “Khôi phục checkpoint”. Phần đã dịch sẽ được giữ lại.</p>}
 
           <nav className="reader-nav">
             <NavButton disabled={currentIndex <= 0} click={() => openChapter(chapters[currentIndex - 1])}><ArrowLeft /> Chương trước</NavButton>
@@ -560,8 +562,8 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
               </div>
             </div>
             <div className="reader-drawer__footer">
-            <button disabled={busy || !current || current?.translation_status === "ready" || current?.translation_status === "queued" || current?.translation_status === "translating"} onClick={() => void translate()} className="reader-primary-action">
-              {busy ? "Đang xếp hàng…" : current?.translation_status === "failed" ? "Thử dịch lại chương này" : "Dịch chương này"}
+            <button disabled={busy || !current || current?.translation_status === "ready"} onClick={() => void translate()} className="reader-primary-action">
+              {busy ? "Đang kiểm tra…" : current?.translation_status === "translating" ? "Khôi phục checkpoint" : current?.translation_status === "queued" ? "Đánh thức hàng dịch" : current?.translation_status === "failed" ? "Khôi phục checkpoint" : "Dịch chương này"}
             </button>
             </div>
           </aside>

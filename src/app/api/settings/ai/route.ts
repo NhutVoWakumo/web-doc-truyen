@@ -1,4 +1,4 @@
-import { requireAllowedUser } from "@/lib/access";
+import { requireAllowedUser, serviceDatabase } from "@/lib/access";
 import { NextRequest, NextResponse } from "next/server";
 
 const DEFAULT_REQUEST_LIMIT = 12;
@@ -23,13 +23,19 @@ function asLimit(value: unknown, min: number, max: number, label: string) {
   return value;
 }
 
+function vietnamToday() {
+  const parts = new Intl.DateTimeFormat("en", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const value = Object.fromEntries(parts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
+  return `${value.year}-${value.month}-${value.day}`;
+}
+
 export async function GET(request: NextRequest) {
   try {
     const user = await requireAllowedUser(request);
     const { data, error } = await user.database.from("app_settings").select("ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron").eq("owner_id", user.id).maybeSingle();
     if (error) throw error;
     const config = data as AppSettings | null;
-    const { data: usage, error: usageError } = await user.database.from("ai_daily_usage").select("request_count,input_chars").eq("owner_id", user.id).eq("usage_date", new Date().toISOString().slice(0, 10)).maybeSingle();
+    const { data: usage, error: usageError } = await user.database.from("ai_daily_usage").select("request_count,input_chars").eq("owner_id", user.id).eq("usage_date", vietnamToday()).maybeSingle();
     if (usageError) throw usageError;
     const { count, error: modelsError } = await user.database.from("provider_models").select("id", { count: "exact", head: true });
     if (modelsError) throw modelsError;
@@ -55,8 +61,36 @@ export async function PUT(request: NextRequest) {
     if (!available) return NextResponse.json({ error: "Model không có trong danh sách Worker đã đồng bộ. Hãy chờ lần chạy kế tiếp." }, { status: 400 });
     const { error } = await user.database.from("app_settings").upsert({ owner_id: user.id, ai_model: model, daily_request_limit: requestLimit, daily_input_char_limit: charLimit, translations_per_cron: batchLimit, updated_at: new Date().toISOString() });
     if (error) throw error;
+    await resumeBudgetDeferredJobs(user.id);
+    await triggerWorker();
     return NextResponse.json({ model, dailyRequestLimit: requestLimit, dailyInputCharLimit: charLimit, translationsPerCron: batchLimit });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể lưu Settings." }, { status: 400 });
   }
+}
+
+async function resumeBudgetDeferredJobs(userId: string) {
+  const database = serviceDatabase();
+  const { data: books, error: bookError } = await database.from("books").select("id").eq("owner_id", userId);
+  if (bookError || !books?.length) return;
+  const { data: chapters, error: chapterError } = await database.from("chapters").select("id").in("book_id", books.map((book) => book.id));
+  if (chapterError || !chapters?.length) return;
+  const chapterIds = chapters.map((chapter) => chapter.id);
+  const { data: jobs, error: jobError } = await database.from("translation_jobs").select("id,chapter_id").in("chapter_id", chapterIds).eq("status", "queued").ilike("error_message", "Đã chạm ngân sách AI hôm nay%");
+  if (jobError || !jobs?.length) return;
+  const now = new Date().toISOString();
+  const { error: wakeError } = await database.from("translation_jobs").update({ next_run_at: now, attempts: 0, locked_at: null, error_message: null }).in("id", jobs.map((job) => job.id));
+  if (wakeError) throw wakeError;
+  const { error: chapterWakeError } = await database.from("chapters").update({ translation_status: "queued", translation_error: null }).in("id", jobs.map((job) => job.chapter_id)).is("translated_text", null);
+  if (chapterWakeError) throw chapterWakeError;
+}
+
+async function triggerWorker() {
+  const signupUrl = process.env.WORKER_SIGNUP_URL;
+  const secret = process.env.CRAWL_BRIDGE_SECRET;
+  if (!signupUrl || !secret) return;
+  const endpoint = new URL(signupUrl);
+  endpoint.pathname = "/run";
+  endpoint.search = "";
+  await fetch(endpoint, { method: "POST", headers: { "x-crawl-bridge-secret": secret }, cache: "no-store", signal: AbortSignal.timeout(4_000) }).catch(() => null);
 }
