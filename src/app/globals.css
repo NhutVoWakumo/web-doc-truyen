@@ -132,6 +132,8 @@ button, input, select { font: inherit; }
 .reader-primary-action:disabled { cursor: not-allowed; opacity: 0.45; }
 
 .reader-pip-body { margin: 0; background: var(--reader-paper); color: var(--reader-ink); }
+.reader-pip-scrollbar-hidden, .reader-pip-scrollbar-hidden body { scrollbar-width: none; }
+.reader-pip-scrollbar-hidden::-webkit-scrollbar, .reader-pip-scrollbar-hidden body::-webkit-scrollbar { display: none; }
 .reader-pip { min-height: 100dvh; background: var(--reader-paper); color: var(--reader-ink); font-family: var(--font-reader-ui); }
 .reader-pip__topbar { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; min-height: 3rem; padding: 0 var(--space-md); border-bottom: 1px solid var(--reader-rule); background: var(--reader-paper-overlay); color: var(--reader-muted); font-size: .75rem; }
 .reader-pip__tools { display: flex; align-items: center; gap: .3rem; }

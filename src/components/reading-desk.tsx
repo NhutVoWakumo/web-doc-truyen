@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, ArrowRight, Books, GearSix, List, Minus, PictureInPicture, Plus, X } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowRight, Books, Eye, EyeSlash, GearSix, List, Minus, PictureInPicture, Plus, X } from "@phosphor-icons/react";
 import { type Session } from "@supabase/supabase-js";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -611,6 +611,7 @@ function FloatingReader({ chapter, detail, previous, next, preferences, pipWindo
 }) {
   const [pipWidth, setPipWidth] = useState(() => pipWindow.innerWidth);
   const [manualFontSize, setManualFontSize] = useState<number | null>(() => readPipFontSize());
+  const [showScrollbar, setShowScrollbar] = useState(false);
   useLayoutEffect(() => {
     // Document PiP owns a separate scrolling viewport. The main reader's
     // window.scrollTo() cannot affect it, so navigation used to retain the
@@ -627,6 +628,11 @@ function FloatingReader({ chapter, detail, previous, next, preferences, pipWindo
     pipWindow.addEventListener("resize", syncWidth);
     return () => pipWindow.removeEventListener("resize", syncWidth);
   }, [pipWindow]);
+  useEffect(() => {
+    const root = pipWindow.document.documentElement;
+    root.classList.toggle("reader-pip-scrollbar-hidden", !showScrollbar);
+    return () => root.classList.remove("reader-pip-scrollbar-hidden");
+  }, [pipWindow, showScrollbar]);
   const autoFontSize = scalePipFont(preferences.fontSize, pipWidth);
   const fontSize = manualFontSize ?? autoFontSize;
   const changeFontSize = (next: number) => {
@@ -640,7 +646,7 @@ function FloatingReader({ chapter, detail, previous, next, preferences, pipWindo
   };
   const content = detail?.translated_text ?? joinDraft(detail?.translation_draft, detail?.translation_chunk_draft) ?? detail?.source_text ?? "Đang tải nội dung chương…";
   return <main className="reader-pip">
-    <header className="reader-pip__topbar"><span>Chương {chapter.chapter_number}</span><span className="reader-pip__tools"><button disabled={fontSize <= 13} onClick={() => changeFontSize(fontSize - 1)} aria-label="Giảm cỡ chữ cửa sổ nổi"><Minus size={15} /></button><button onClick={resetFontSize} aria-label="Tự động chỉnh cỡ chữ theo cửa sổ" className={manualFontSize === null ? "is-auto" : ""}>A<span>{fontSize}</span></button><button disabled={fontSize >= 22} onClick={() => changeFontSize(fontSize + 1)} aria-label="Tăng cỡ chữ cửa sổ nổi"><Plus size={15} /></button><button onClick={onClose} aria-label="Đóng cửa sổ nổi"><X size={18} /></button></span></header>
+    <header className="reader-pip__topbar"><span>Chương {chapter.chapter_number}</span><span className="reader-pip__tools"><button disabled={fontSize <= 13} onClick={() => changeFontSize(fontSize - 1)} aria-label="Giảm cỡ chữ cửa sổ nổi"><Minus size={15} /></button><button onClick={resetFontSize} aria-label="Tự động chỉnh cỡ chữ theo cửa sổ" className={manualFontSize === null ? "is-auto" : ""}>A<span>{fontSize}</span></button><button disabled={fontSize >= 22} onClick={() => changeFontSize(fontSize + 1)} aria-label="Tăng cỡ chữ cửa sổ nổi"><Plus size={15} /></button><button onClick={() => setShowScrollbar((value) => !value)} aria-label={showScrollbar ? "Ẩn thanh cuộn" : "Hiện thanh cuộn"} title={showScrollbar ? "Ẩn thanh cuộn" : "Hiện thanh cuộn"}>{showScrollbar ? <EyeSlash size={16} /> : <Eye size={16} />}</button><button onClick={onClose} aria-label="Đóng cửa sổ nổi"><X size={18} /></button></span></header>
     <section className="reader-pip__document">
       <h1>{cleanTitle(detail?.translation_title ?? chapter.title)}</h1>
       {chapter.translation_status === "translating" && <p className="reader-pip__state">Đang dịch — {detail?.translation_progress ?? chapter.translation_progress ?? 1}%</p>}
