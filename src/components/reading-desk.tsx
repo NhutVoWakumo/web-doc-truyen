@@ -602,10 +602,7 @@ function FloatingReader({ chapter, detail, previous, next, preferences, pipWindo
     // Document PiP owns a separate scrolling viewport. The main reader's
     // window.scrollTo() cannot affect it, so navigation used to retain the
     // previous chapter's position near the bottom.
-    const scrollToChapterStart = () => {
-      pipWindow.scrollTo({ top: 0, behavior: "auto" });
-      pipWindow.document.scrollingElement?.scrollTo({ top: 0, behavior: "auto" });
-    };
+    const scrollToChapterStart = () => resetPipScroll(pipWindow);
     scrollToChapterStart();
     // Detail data can arrive one render after the chapter summary. Repeat on
     // the next frame so the document stays at its title after layout expands.
@@ -638,6 +635,17 @@ function FloatingReader({ chapter, detail, previous, next, preferences, pipWindo
       <nav className="reader-pip__nav"><button disabled={!previous} onClick={() => previous && onOpenChapter(previous)}><ArrowLeft size={17} /> Trước</button><button disabled={!next} onClick={() => next && onOpenChapter(next)}>Sau <ArrowRight size={17} /></button></nav>
     </section>
   </main>;
+}
+
+function resetPipScroll(pipWindow: Window) {
+  // Chrome's Document PiP may attach scrolling to either the document element
+  // or body. Assign all three synchronously; unlike scrollTo() this cannot be
+  // ignored by the detached PiP viewport.
+  const document = pipWindow.document;
+  document.scrollingElement?.scrollTo({ top: 0, behavior: "auto" });
+  if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+  document.documentElement.scrollTop = 0;
+  document.body.scrollTop = 0;
 }
 
 function scalePipFont(fullscreenSize: number, pipWidth: number) {
