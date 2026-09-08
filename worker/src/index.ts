@@ -107,6 +107,10 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
   const limits = safetyLimits(env);
   const translationsByOwner = new Map<string, number>();
   await recoverStaleTranslations(env);
+  // A cancelled/expired job used to leave the chapter labelled "queued" even
+  // though nothing could ever claim it. Reconcile that display state before
+  // accepting any new reader work; this never queues or calls the provider.
+  await rpc(env, "reconcile_translation_states");
   await refreshModels(env).catch((error) => console.error("Model refresh failed", error instanceof Error ? error.message : "Unknown provider error"));
   for (let count = 0; count < 1; count += 1) {
     const [job] = await rpc<CrawlJob[]>(env, "claim_crawl_job");
@@ -383,6 +387,14 @@ async function retry(env: Env, table: string, id: string, _attempts: number, err
   if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", message);
 }
 async function handleFailure(env: Env, table: string, id: string, attempts: number, error: unknown) { if (error instanceof NonRetriableError) { await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: error.message.slice(0, 500) }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", error.message); return; } return retry(env, table, id, attempts, error); }
-async function deferForBudget(env: Env, id: string) { const tomorrow = new Date(); tomorrow.setUTCHours(24, 5, 0, 0); const message = "Đã chạm ngân sách AI hôm nay; tăng giới hạn trong Settings để tiếp tục ngay, hoặc chờ ngày mai."; await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: tomorrow.toISOString(), locked_at: null, error_message: message }) }); await setTranslationChapterStatus(env, id, "queued", message); }
+function nextVietnamBudgetReset() {
+  // Vietnam has no DST. Build the next 00:05 Asia/Ho_Chi_Minh instant rather
+  // than using Date#setUTCHours(), which previously resumed at 07:05 local.
+  const parts = new Intl.DateTimeFormat("en", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const value = Object.fromEntries(parts.filter((part) => part.type !== "literal").map((part) => [part.type, Number(part.value)]));
+  return new Date(Date.UTC(value.year, value.month - 1, value.day + 1, 0, 5) - 7 * 60 * 60 * 1000);
+}
+
+async function deferForBudget(env: Env, id: string) { const resetAt = nextVietnamBudgetReset(); const message = "Đã chạm ngân sách AI hôm nay; tăng giới hạn trong Settings để tiếp tục ngay, hoặc chờ ngày mai."; await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: resetAt.toISOString(), locked_at: null, error_message: message }) }); await setTranslationChapterStatus(env, id, "queued", message); }
 async function deferForNextRun(env: Env, id: string, attempts: number) { const message = "Đã đạt số chương dịch cho lần chạy Worker này; sẽ tiếp tục ở lượt kế tiếp."; await rest(env, `/rest/v1/translation_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: Math.max(0, attempts - 1), next_run_at: new Date(Date.now() + 4 * 60_000).toISOString(), locked_at: null, error_message: message }) }); await setTranslationChapterStatus(env, id, "queued", message); }
 function json(value: unknown, status = 200) { return new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } }); }

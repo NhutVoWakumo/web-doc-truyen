@@ -239,6 +239,24 @@ begin
 end;
 $$;
 
+-- A chapter is only "queued" while there is an active job that can claim it.
+-- This repairs legacy/cancelled jobs without creating work or touching drafts.
+create or replace function public.reconcile_translation_states()
+returns void language sql security definer set search_path = public as $$
+  update public.chapters as chapter
+  set translation_status = 'idle',
+      translation_progress = 0,
+      translation_error = null
+  where chapter.translation_status = 'queued'
+    and chapter.translated_text is null
+    and not exists (
+      select 1
+      from public.translation_jobs as job
+      where job.chapter_id = chapter.id
+        and job.status in ('queued', 'running')
+    );
+$$;
+
 drop function if exists public.reserve_ai_budget(uuid, integer);
 create or replace function public.reserve_ai_budget(p_owner_id uuid, p_input_chars integer, p_request_limit integer, p_char_limit integer, p_chapter_limit integer)
 returns boolean language plpgsql security definer set search_path = public as $$
