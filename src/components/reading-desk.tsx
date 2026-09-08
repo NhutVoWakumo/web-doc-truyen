@@ -3,7 +3,7 @@
 import { ArrowLeft, ArrowRight, Books, Eye, EyeSlash, GearSix, List, Minus, PictureInPicture, Plus, X } from "@phosphor-icons/react";
 import { type Session } from "@supabase/supabase-js";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
@@ -38,6 +38,7 @@ const documentPiPServerSnapshot = () => false;
 
 export function ReadingDesk({ initialChapterNumber = null, initialBookId = null }: { initialChapterNumber?: number | null; initialBookId?: string | null }) {
   const pathname = usePathname();
+  const router = useRouter();
   const supabase = useMemo(() => getSupabaseBrowserClient(), []);
   const [session, setSession] = useState<Session | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -415,6 +416,26 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     writeLastReaderPath(current.chapter_number, book?.id ?? initialBookId);
   }
 
+  function openSettings() {
+    preserveReaderPosition();
+
+    // A Document PiP portal belongs to this React tree. Navigating the same
+    // tab unmounts that tree and Chrome closes the PiP window, so leave the
+    // reader tab mounted while its floating reader is open.
+    const pipWindow = pipRoot?.ownerDocument.defaultView;
+    if (pipWindow && !pipWindow.closed) {
+      const settingsWindow = window.open("/settings", "_blank");
+      if (settingsWindow) {
+        settingsWindow.opener = null;
+      } else {
+        setNotice("Trình duyệt đã chặn tab Cài đặt. Hãy cho phép pop-up để giữ cửa sổ đọc nổi mở.");
+      }
+      return;
+    }
+
+    router.push("/settings");
+  }
+
   async function openFloatingReader() {
     const pip = (window as Window & { documentPictureInPicture?: DocumentPiP }).documentPictureInPicture;
     if (!pip || !current) return;
@@ -485,7 +506,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
         <span className="reader-topbar__actions">
           <Link aria-label="Thư viện" href="/" onClick={preserveReaderPosition} className="reader-icon-button"><Books size={19} /></Link>
           {pipSupported && <button aria-label="Mở cửa sổ đọc nổi" title="Mở cửa sổ đọc nổi" onClick={() => void openFloatingReader()} className="reader-icon-button"><PictureInPicture size={19} /></button>}
-          <Link aria-label="Cài đặt" href="/settings" onClick={preserveReaderPosition} className="reader-icon-button"><GearSix size={19} /></Link>
+          <button aria-label="Cài đặt" title={pipRoot ? "Mở Cài đặt ở tab mới để giữ cửa sổ đọc nổi" : "Cài đặt"} onClick={openSettings} className="reader-icon-button"><GearSix size={19} /></button>
         </span>
       </header>
       <div className="reader-progress" aria-hidden="true"><span style={{ transform: `scaleX(${readingProgress / 100})` }} /></div>
