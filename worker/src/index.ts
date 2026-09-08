@@ -14,6 +14,7 @@ interface ExecutionContext { waitUntil(promise: Promise<unknown>): void; }
 type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "backfill"; start_url: string | null; max_chapters: number; attempts: number };
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
 type Chapter = { externalId: string; number: number | null; title: string; novelTitle: string; sourceUrl: string; sourceText: string; contentHash: string; nextUrl: string | null };
+type TokenUsage = { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
 class NonRetriableError extends Error {}
 type SafetyLimits = { requestsPerDay: number; charsPerDay: number; charsPerChapter: number; maxTranslationsPerCron: number };
 function safetyLimits(env: Env): SafetyLimits {
@@ -228,14 +229,15 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
   // checkpoint comfortably below that runtime ceiling; this remains genuine
   // SSE streaming, just in durable sub-chapter slices.
-  const ai = await fetch(`${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` }, signal: AbortSignal.timeout(25_000), body: JSON.stringify({ model: settings.ai_model, temperature: 0.2, max_completion_tokens: 900, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] }) });
-  if (!ai.ok) throw new Error(`AI provider HTTP ${ai.status}.`);
-  const raw = await readOpenAIStream(ai, async (partial) => {
+  const ai = await openTranslationStream(env, { model: settings.ai_model, temperature: 0.2, max_completion_tokens: 900, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
+  const streamed = await readOpenAIStream(ai, async (partial) => {
     const draft = cursor === 0 ? parseStreamingTranslation(partial).content : partial.trim();
     if (!draft) return;
     const estimated = Math.min(95, Math.max(2, Math.round(((cursor + sourceChunk.length * 0.85) / sourceText.length) * 100)));
     await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_chunk_draft: draft, translation_progress: estimated }) });
   });
+  const raw = streamed.content;
+  if (streamed.usage) await recordTokenUsage(env, book.owner_id, streamed.usage);
   if (!raw) throw new Error("AI provider không trả bản dịch.");
   const parsed = cursor === 0 ? parseStreamingTranslation(raw) : { title: chapter.translation_title ?? "", content: raw.trim() };
   if (!parsed.content) throw new Error("AI trả thiếu nội dung bản dịch.");
@@ -272,21 +274,41 @@ function nextSourceChunk(source: string, cursor: number) {
   return source.slice(cursor, breakpoint > cursor + 300 ? breakpoint + 1 : end);
 }
 
+async function openTranslationStream(env: Env, payload: Record<string, unknown>) {
+  const endpoint = `${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`;
+  const headers = { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` };
+  const withUsage = await fetch(endpoint, { method: "POST", headers, signal: AbortSignal.timeout(25_000), body: JSON.stringify({ ...payload, stream_options: { include_usage: true } }) });
+  if (withUsage.ok) return withUsage;
+
+  // Some OpenAI-compatible gateways reject stream_options entirely. Fall back
+  // only for that capability mismatch, preserving the old streaming path and
+  // leaving token usage visibly unavailable rather than breaking reading.
+  const errorText = await withUsage.text();
+  if (withUsage.status !== 400 || !/stream_options|include_usage/i.test(errorText)) {
+    throw new Error(`AI provider HTTP ${withUsage.status}.`);
+  }
+  const fallback = await fetch(endpoint, { method: "POST", headers, signal: AbortSignal.timeout(25_000), body: JSON.stringify(payload) });
+  if (!fallback.ok) throw new Error(`AI provider HTTP ${fallback.status}.`);
+  return fallback;
+}
+
 async function readOpenAIStream(response: Response, onProgress: (partial: string) => Promise<void>) {
   if (!response.body) throw new Error("AI provider không trả stream bản dịch.");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let content = "";
+  let usage: TokenUsage | null = null;
   let lastReported = 0;
   const consume = (line: string) => {
     if (!line.startsWith("data:")) return false;
     const data = line.slice(5).trim();
     if (!data || data === "[DONE]") return data === "[DONE]";
     try {
-      const chunk = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }> };
+      const chunk = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>; usage?: TokenUsage | null };
       const choice = chunk.choices?.[0];
       content += choice?.delta?.content ?? "";
+      if (chunk.usage) usage = chunk.usage;
       return Boolean(choice?.finish_reason);
     } catch {
       // Ignore provider keepalives or non-JSON SSE metadata; valid content
@@ -310,7 +332,29 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   if (buffer) consume(buffer);
   if (content.length > lastReported) await onProgress(content);
   if (!content) throw new Error("AI provider không trả nội dung stream.");
-  return content;
+  return { content, usage: normalizeTokenUsage(usage) };
+}
+
+function normalizeTokenUsage(usage: TokenUsage | null): { promptTokens: number; completionTokens: number; totalTokens: number } | null {
+  if (!usage) return null;
+  const promptTokens = usage.prompt_tokens;
+  const completionTokens = usage.completion_tokens;
+  const totalTokens = usage.total_tokens;
+  if (
+    typeof promptTokens !== "number" || !Number.isInteger(promptTokens) || promptTokens < 0
+    || typeof completionTokens !== "number" || !Number.isInteger(completionTokens) || completionTokens < 0
+    || typeof totalTokens !== "number" || !Number.isInteger(totalTokens) || totalTokens < 0
+  ) return null;
+  return { promptTokens, completionTokens, totalTokens };
+}
+
+async function recordTokenUsage(env: Env, ownerId: string, usage: { promptTokens: number; completionTokens: number; totalTokens: number }) {
+  await rpc(env, "record_ai_token_usage", {
+    p_owner_id: ownerId,
+    p_prompt_tokens: usage.promptTokens,
+    p_completion_tokens: usage.completionTokens,
+    p_total_tokens: usage.totalTokens,
+  });
 }
 
 async function refreshModels(env: Env) {

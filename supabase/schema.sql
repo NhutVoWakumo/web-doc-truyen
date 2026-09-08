@@ -159,10 +159,18 @@ create table if not exists public.ai_daily_usage (
   usage_date date not null default (timezone('Asia/Ho_Chi_Minh', now()))::date,
   request_count integer not null default 0 check (request_count >= 0),
   input_chars integer not null default 0 check (input_chars >= 0),
+  prompt_tokens integer not null default 0 check (prompt_tokens >= 0),
+  completion_tokens integer not null default 0 check (completion_tokens >= 0),
+  total_tokens integer not null default 0 check (total_tokens >= 0),
+  token_usage_request_count integer not null default 0 check (token_usage_request_count >= 0),
   created_at timestamptz not null default now(),
   primary key (owner_id, usage_date)
 );
 alter table public.ai_daily_usage alter column usage_date set default (timezone('Asia/Ho_Chi_Minh', now()))::date;
+alter table public.ai_daily_usage add column if not exists prompt_tokens integer not null default 0;
+alter table public.ai_daily_usage add column if not exists completion_tokens integer not null default 0;
+alter table public.ai_daily_usage add column if not exists total_tokens integer not null default 0;
+alter table public.ai_daily_usage add column if not exists token_usage_request_count integer not null default 0;
 
 alter table public.books enable row level security;
 alter table public.chapters enable row level security;
@@ -310,3 +318,24 @@ revoke all on function public.reserve_ai_budget(uuid, integer, integer, integer,
 grant execute on function public.claim_crawl_job() to service_role;
 grant execute on function public.claim_translation_job() to service_role;
 grant execute on function public.reserve_ai_budget(uuid, integer, integer, integer, integer) to service_role;
+
+-- Token usage is reported after a provider stream completes. It is accounting
+-- only: the character/request reservation above stays the pre-call safety
+-- guard because actual usage cannot be known before making the request.
+create or replace function public.record_ai_token_usage(p_owner_id uuid, p_prompt_tokens integer, p_completion_tokens integer, p_total_tokens integer)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if p_prompt_tokens < 0 or p_completion_tokens < 0 or p_total_tokens < 0 then
+    raise exception 'Token counts cannot be negative';
+  end if;
+  insert into public.ai_daily_usage as usage (owner_id, usage_date, prompt_tokens, completion_tokens, total_tokens, token_usage_request_count)
+  values (p_owner_id, timezone('Asia/Ho_Chi_Minh', now())::date, p_prompt_tokens, p_completion_tokens, p_total_tokens, 1)
+  on conflict (owner_id, usage_date) do update
+    set prompt_tokens = usage.prompt_tokens + excluded.prompt_tokens,
+        completion_tokens = usage.completion_tokens + excluded.completion_tokens,
+        total_tokens = usage.total_tokens + excluded.total_tokens,
+        token_usage_request_count = usage.token_usage_request_count + 1;
+end;
+$$;
+revoke all on function public.record_ai_token_usage(uuid, integer, integer, integer) from public, anon, authenticated;
+grant execute on function public.record_ai_token_usage(uuid, integer, integer, integer) to service_role;

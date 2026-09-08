@@ -35,7 +35,7 @@ export async function GET(request: NextRequest) {
     const { data, error } = await user.database.from("app_settings").select("ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron").eq("owner_id", user.id).maybeSingle();
     if (error) throw error;
     const config = data as AppSettings | null;
-    const { data: usage, error: usageError } = await user.database.from("ai_daily_usage").select("request_count,input_chars").eq("owner_id", user.id).eq("usage_date", vietnamToday()).maybeSingle();
+    const { data: usage, error: usageError } = await user.database.from("ai_daily_usage").select("request_count,input_chars,prompt_tokens,completion_tokens,total_tokens,token_usage_request_count").eq("owner_id", user.id).eq("usage_date", vietnamToday()).maybeSingle();
     if (usageError) throw usageError;
     // The endpoint has already authenticated the reader and model IDs are
     // non-sensitive. Read the Worker-owned cache with the server role so a
@@ -47,7 +47,11 @@ export async function GET(request: NextRequest) {
     const sourceCharsLimit = config?.daily_input_char_limit ?? DEFAULT_CHAR_LIMIT;
     const requestsUsed = usage?.request_count ?? 0;
     const sourceCharsUsed = usage?.input_chars ?? 0;
-    return NextResponse.json({ configured: Boolean(count), model: config?.ai_model ?? null, translationsPerCron: config?.translations_per_cron ?? DEFAULT_TRANSLATIONS_PER_CRON, budget: { requestsUsed, requestsLimit, sourceCharsUsed, sourceCharsLimit, remainingSourceChars: Math.max(0, sourceCharsLimit - sourceCharsUsed), reached: requestsUsed >= requestsLimit || sourceCharsUsed >= sourceCharsLimit } });
+    const promptTokens = usage?.prompt_tokens ?? 0;
+    const completionTokens = usage?.completion_tokens ?? 0;
+    const totalTokens = usage?.total_tokens ?? 0;
+    const tokenUsageRequestCount = usage?.token_usage_request_count ?? 0;
+    return NextResponse.json({ configured: Boolean(count), model: config?.ai_model ?? null, translationsPerCron: config?.translations_per_cron ?? DEFAULT_TRANSLATIONS_PER_CRON, budget: { requestsUsed, requestsLimit, sourceCharsUsed, sourceCharsLimit, promptTokens, completionTokens, totalTokens, tokenUsageRequestCount, remainingSourceChars: Math.max(0, sourceCharsLimit - sourceCharsUsed), reached: requestsUsed >= requestsLimit || sourceCharsUsed >= sourceCharsLimit } });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể tải Settings." }, { status: 401 });
   }
