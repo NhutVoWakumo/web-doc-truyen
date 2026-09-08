@@ -598,6 +598,20 @@ function FloatingReader({ chapter, detail, previous, next, preferences, pipWindo
 }) {
   const [pipWidth, setPipWidth] = useState(() => pipWindow.innerWidth);
   const [manualFontSize, setManualFontSize] = useState<number | null>(() => readPipFontSize());
+  useLayoutEffect(() => {
+    // Document PiP owns a separate scrolling viewport. The main reader's
+    // window.scrollTo() cannot affect it, so navigation used to retain the
+    // previous chapter's position near the bottom.
+    const scrollToChapterStart = () => {
+      pipWindow.scrollTo({ top: 0, behavior: "auto" });
+      pipWindow.document.scrollingElement?.scrollTo({ top: 0, behavior: "auto" });
+    };
+    scrollToChapterStart();
+    // Detail data can arrive one render after the chapter summary. Repeat on
+    // the next frame so the document stays at its title after layout expands.
+    const frame = pipWindow.requestAnimationFrame(scrollToChapterStart);
+    return () => pipWindow.cancelAnimationFrame(frame);
+  }, [chapter.id, pipWindow]);
   useEffect(() => {
     const syncWidth = () => setPipWidth(pipWindow.innerWidth);
     pipWindow.addEventListener("resize", syncWidth);
