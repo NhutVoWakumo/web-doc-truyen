@@ -37,7 +37,11 @@ export async function GET(request: NextRequest) {
     const config = data as AppSettings | null;
     const { data: usage, error: usageError } = await user.database.from("ai_daily_usage").select("request_count,input_chars").eq("owner_id", user.id).eq("usage_date", vietnamToday()).maybeSingle();
     if (usageError) throw usageError;
-    const { count, error: modelsError } = await user.database.from("provider_models").select("id", { count: "exact", head: true });
+    // The endpoint has already authenticated the reader and model IDs are
+    // non-sensitive. Read the Worker-owned cache with the server role so a
+    // browser/RLS refresh hiccup never makes Settings claim that no model is
+    // configured while translations are otherwise available.
+    const { count, error: modelsError } = await serviceDatabase().from("provider_models").select("id", { count: "exact", head: true });
     if (modelsError) throw modelsError;
     const requestsLimit = config?.daily_request_limit ?? DEFAULT_REQUEST_LIMIT;
     const sourceCharsLimit = config?.daily_input_char_limit ?? DEFAULT_CHAR_LIMIT;
@@ -57,7 +61,7 @@ export async function PUT(request: NextRequest) {
     const requestLimit = asLimit(dailyRequestLimit ?? DEFAULT_REQUEST_LIMIT, 1, MAX_REQUEST_LIMIT, "Số lượt dịch mỗi ngày");
     const charLimit = asLimit(dailyInputCharLimit ?? DEFAULT_CHAR_LIMIT, MIN_CHAR_LIMIT, MAX_CHAR_LIMIT, "Ngân sách ký tự mỗi ngày");
     const batchLimit = asLimit(translationsPerCron ?? DEFAULT_TRANSLATIONS_PER_CRON, 1, MAX_TRANSLATIONS_PER_CRON, "Số chương mỗi lần Worker chạy");
-    const { data: available } = await user.database.from("provider_models").select("id").eq("id", model).maybeSingle();
+    const { data: available } = await serviceDatabase().from("provider_models").select("id").eq("id", model).maybeSingle();
     if (!available) return NextResponse.json({ error: "Model không có trong danh sách Worker đã đồng bộ. Hãy chờ lần chạy kế tiếp." }, { status: 400 });
     const { error } = await user.database.from("app_settings").upsert({ owner_id: user.id, ai_model: model, daily_request_limit: requestLimit, daily_input_char_limit: charLimit, translations_per_cron: batchLimit, updated_at: new Date().toISOString() });
     if (error) throw error;

@@ -1,10 +1,12 @@
-import { requireAllowedUser } from "@/lib/access";
+import { requireAllowedUser, serviceDatabase } from "@/lib/access";
 import { NextRequest, NextResponse } from "next/server";
 
 export async function GET(request: NextRequest) {
   try {
-    const user = await requireAllowedUser(request);
-    const { data, error } = await user.database.from("provider_models").select("id").order("id");
+    await requireAllowedUser(request);
+    // requireAllowedUser above protects this endpoint. Provider model IDs are
+    // safe to return, while the cache itself remains Worker/server-owned.
+    const { data, error } = await serviceDatabase().from("provider_models").select("id").order("id");
     if (error) throw error;
     return NextResponse.json({ models: (data ?? []).map((model) => model.id) });
   } catch (error) {
