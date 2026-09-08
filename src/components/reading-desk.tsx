@@ -114,19 +114,10 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       const userId = session.user.id;
       const cacheCandidate = readReaderCache(userId);
       const cached = cacheCandidate && (!initialBookId || cacheCandidate.book.id === initialBookId) ? cacheCandidate : null;
-      if (cached) {
-        const preferredNumber = routeChapterNumber(pathnameRef.current) ?? initialChapterNumberRef.current ?? cached.currentNumber ?? cached.book.last_read_number;
-        const selected = findChapter(cached.chapters, preferredNumber, cached.book.last_read_external_id);
-        setBook(cached.book);
-        setChapters(cached.chapters);
-        setChapterId(selected?.id ?? null);
-        const cachedDetail = selected ? readCachedDetail(userId, selected.id) : null;
-        setDetail(cachedDetail);
-        setContentLoading(!cachedDetail);
-        setIndexLoading(false);
-      } else {
-        setIndexLoading(true);
-      }
+      const requestedNumber = routeChapterNumber(pathnameRef.current) ?? initialChapterNumberRef.current;
+      // Resolve the server resume point before painting cache. A stale cache
+      // used to visibly flash chapter 3142 before correcting itself to 3150.
+      setIndexLoading(true);
 
       const selectedBookQuery = initialBookId
         ? await supabase.from("books").select("id,title,last_read_external_id,last_read_number").eq("id", initialBookId).single()
@@ -139,6 +130,22 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       }
 
       const selectedBook = selectedBookQuery.data as Book;
+      if (cached) {
+        const cachedPreferredNumber = Math.max(
+          selectedBook.last_read_number ?? 0,
+          requestedNumber ?? 0,
+          cached.currentNumber ?? 0,
+          cached.book.last_read_number ?? 0,
+        ) || null;
+        const cachedSelected = findChapter(cached.chapters, cachedPreferredNumber, selectedBook.last_read_external_id ?? cached.book.last_read_external_id);
+        setBook(selectedBook);
+        setChapters(cached.chapters);
+        setChapterId(cachedSelected?.id ?? null);
+        const cachedDetail = cachedSelected ? readCachedDetail(userId, cachedSelected.id) : null;
+        setDetail(cachedDetail);
+        setContentLoading(!cachedDetail);
+        setIndexLoading(false);
+      }
       const { data: chapterData, error: chapterError } = await supabase
         .from("chapters")
         .select("id,external_id,chapter_number,title,translation_status,translation_progress,translation_error")
@@ -152,9 +159,15 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       }
 
       const next = (chapterData ?? []) as ChapterSummary[];
-      // The server resume point wins over a possibly stale local cache. This
-      // prevents an older tab or cached library snapshot from jumping back.
-      const preferredNumber = routeChapterNumber(window.location.pathname) ?? initialChapterNumberRef.current ?? selectedBook.last_read_number ?? cached?.currentNumber ?? null;
+      // A returning reader must never be sent backwards by a stale route or
+      // cache. In-session chapter navigation is state-driven and unaffected;
+      // this only resolves the initial resume target after a reload/re-entry.
+      const preferredNumber = Math.max(
+        selectedBook.last_read_number ?? 0,
+        routeChapterNumber(window.location.pathname) ?? 0,
+        initialChapterNumberRef.current ?? 0,
+        cached?.currentNumber ?? 0,
+      ) || null;
       const selected = findChapter(next, preferredNumber, selectedBook.last_read_external_id);
       setBook(selectedBook);
       setChapters(next);
