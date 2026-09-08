@@ -124,7 +124,7 @@ create table if not exists public.app_settings (
   ai_model text,
   daily_request_limit integer not null default 12 check (daily_request_limit between 1 and 500),
   daily_input_char_limit integer not null default 120000 check (daily_input_char_limit between 1000 and 5000000),
-  translations_per_cron integer not null default 1 check (translations_per_cron between 1 and 3),
+  translations_per_cron integer not null default 1 check (translations_per_cron between 1 and 5),
   updated_at timestamptz not null default now()
 );
 
@@ -139,7 +139,7 @@ do $$ begin
 exception when duplicate_object then null;
 end $$;
 do $$ begin
-  alter table public.app_settings add constraint app_settings_translations_per_cron_check check (translations_per_cron between 1 and 3);
+  alter table public.app_settings add constraint app_settings_translations_per_cron_check check (translations_per_cron between 1 and 5);
 exception when duplicate_object then null;
 end $$;
 do $$ begin

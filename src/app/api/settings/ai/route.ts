@@ -7,7 +7,7 @@ const MAX_REQUEST_LIMIT = 500;
 const MIN_CHAR_LIMIT = 1_000;
 const MAX_CHAR_LIMIT = 5_000_000;
 const DEFAULT_TRANSLATIONS_PER_CRON = 1;
-const MAX_TRANSLATIONS_PER_CRON = 3;
+const MAX_TRANSLATIONS_PER_CRON = 5;
 
 type AppSettings = {
   ai_model: string | null;

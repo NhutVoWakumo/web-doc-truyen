@@ -20,8 +20,8 @@ type SafetyLimits = { requestsPerDay: number; charsPerDay: number; charsPerChapt
 function safetyLimits(env: Env): SafetyLimits {
   // Strict is the default for initial QC. Change only this Worker variable to `normal` later.
   return env.AI_SAFETY_MODE === "normal"
-    ? { requestsPerDay: 120, charsPerDay: 1_200_000, charsPerChapter: 80_000, maxTranslationsPerCron: 3 }
-    : { requestsPerDay: 12, charsPerDay: 120_000, charsPerChapter: 24_000, maxTranslationsPerCron: 3 };
+    ? { requestsPerDay: 120, charsPerDay: 1_200_000, charsPerChapter: 80_000, maxTranslationsPerCron: 5 }
+    : { requestsPerDay: 12, charsPerDay: 120_000, charsPerChapter: 24_000, maxTranslationsPerCron: 5 };
 }
 
 const xianxiaPrompt = `Bạn dịch tiểu thuyết huyền huyễn/tu tiên Trung Quốc sang tiếng Việt như bản truyện đã biên tập.
