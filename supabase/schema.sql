@@ -255,6 +255,34 @@ returns void language sql security definer set search_path = public as $$
       where job.chapter_id = chapter.id
         and job.status in ('queued', 'running')
     );
+
+  update public.chapters as chapter
+  set translation_status = 'failed',
+      translation_error = coalesce(
+        (
+          select job.error_message
+          from public.translation_jobs as job
+          where job.chapter_id = chapter.id
+            and job.status in ('failed', 'cancelled')
+          order by job.created_at desc
+          limit 1
+        ),
+        'Lượt dịch đã dừng. Bấm khôi phục checkpoint để tiếp tục phần còn lại.'
+      )
+  where chapter.translation_status = 'translating'
+    and chapter.translated_text is null
+    and not exists (
+      select 1
+      from public.translation_jobs as job
+      where job.chapter_id = chapter.id
+        and job.status in ('queued', 'running')
+    )
+    and exists (
+      select 1
+      from public.translation_jobs as job
+      where job.chapter_id = chapter.id
+        and job.status in ('failed', 'cancelled')
+    );
 $$;
 
 drop function if exists public.reserve_ai_budget(uuid, integer);

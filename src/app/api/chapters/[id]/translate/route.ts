@@ -39,12 +39,27 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       .eq("chapters.book_id", chapter.book_id)
       .in("status", ["queued", "running"]);
     if (activeJobsError) throw activeJobsError;
+    // Terminal jobs are normally reflected on chapters by the Worker. Fetch
+    // the current window too, because a Worker interruption can leave a
+    // checkpoint labelled "translating" after its job already failed.
+    const { data: terminalJobs, error: terminalJobsError } = await database
+      .from("translation_jobs")
+      .select("id,chapter_id,status,locked_at,error_message,created_at")
+      .in("chapter_id", requestedIds)
+      .in("status", ["failed", "cancelled"])
+      .order("created_at", { ascending: false });
+    if (terminalJobsError) throw terminalJobsError;
     // An explicit reader action can rescue a checkpoint after the Worker has
     // stopped. It never restarts a fresh running stream: only queued jobs, or
     // a lock older than the Worker stale cutoff, are returned to the queue.
     const staleBefore = Date.now() - 3 * 60_000;
+    const latestTerminalByChapter = new Map<string, typeof terminalJobs extends Array<infer Job> ? Job : never>();
+    for (const job of terminalJobs ?? []) if (!latestTerminalByChapter.has(job.chapter_id)) latestTerminalByChapter.set(job.chapter_id, job);
     const recoverableJobs = isManualRetry
-      ? (activeJobs ?? []).filter((job) => requestedIds.includes(job.chapter_id) && (job.status === "queued" || (job.status === "running" && job.locked_at && new Date(job.locked_at).getTime() < staleBefore)))
+      ? [
+          ...(activeJobs ?? []).filter((job) => requestedIds.includes(job.chapter_id) && (job.status === "queued" || (job.status === "running" && job.locked_at && new Date(job.locked_at).getTime() < staleBefore))),
+          ...[...latestTerminalByChapter.values()],
+        ]
       : [];
     if (recoverableJobs.length) {
       const recoveredIds = recoverableJobs.map((job) => job.id);
@@ -67,6 +82,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     const recoveredJobIds = new Set(recoverableJobs.map((job) => job.id));
     const recoveredChapterIds = new Set(recoverableJobs.map((job) => job.chapter_id));
     const activeByChapter = new Map((activeJobs ?? []).filter((job) => requestedIds.includes(job.chapter_id)).map((job) => [job.chapter_id, recoveredJobIds.has(job.id) ? "queued" : job.status]));
+    for (const job of recoverableJobs) activeByChapter.set(job.chapter_id, "queued");
     const chapterById = new Map(windowChapters.map((item) => [item.id, item]));
     const orderedWindow = requestedIds.flatMap((chapterId) => {
       const item = chapterById.get(chapterId);
