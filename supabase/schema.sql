@@ -59,6 +59,23 @@ alter table public.chapters add column if not exists translation_title text;
 alter table public.chapters add column if not exists translation_progress integer not null default 0;
 alter table public.chapters add column if not exists translation_error text;
 
+-- Small, replaceable translation memory. This intentionally holds terms only;
+-- chapter prose remains solely in chapters.translated_text and is never copied.
+create table if not exists public.translation_memory_terms (
+  book_id uuid not null references public.books(id) on delete cascade,
+  source_term text not null check (char_length(source_term) between 2 and 16),
+  translated_term text not null check (char_length(translated_term) between 2 and 60),
+  confidence smallint not null default 50 check (confidence between 0 and 100),
+  locked boolean not null default false,
+  seen_count integer not null default 1 check (seen_count > 0),
+  source_chapter_id uuid references public.chapters(id) on delete set null,
+  last_used_at timestamptz not null default now(),
+  expires_at timestamptz not null default now() + interval '45 days',
+  created_at timestamptz not null default now(),
+  primary key (book_id, source_term)
+);
+create index if not exists translation_memory_terms_book_active_idx on public.translation_memory_terms (book_id, locked desc, last_used_at desc);
+
 create table if not exists public.crawl_jobs (
   id uuid primary key default gen_random_uuid(),
   book_id uuid not null references public.books(id) on delete cascade,
@@ -180,6 +197,7 @@ alter table public.app_settings enable row level security;
 alter table public.app_users enable row level security;
 alter table public.provider_models enable row level security;
 alter table public.ai_daily_usage enable row level security;
+alter table public.translation_memory_terms enable row level security;
 
 drop policy if exists "Owners read their books" on public.books;
 drop policy if exists "Users manage their books" on public.books;
@@ -207,6 +225,8 @@ drop policy if exists "Authenticated users read cached models" on public.provide
 create policy "Authenticated users read cached models" on public.provider_models for select to authenticated using (true);
 drop policy if exists "Users read their AI usage" on public.ai_daily_usage;
 create policy "Users read their AI usage" on public.ai_daily_usage for select using (auth.uid() = owner_id);
+drop policy if exists "Users read their translation memory" on public.translation_memory_terms;
+create policy "Users read their translation memory" on public.translation_memory_terms for select using (exists (select 1 from public.books where books.id = translation_memory_terms.book_id and books.owner_id = auth.uid()));
 
 create or replace function public.claim_crawl_job()
 returns setof public.crawl_jobs language plpgsql security definer set search_path = public as $$
@@ -339,3 +359,36 @@ end;
 $$;
 revoke all on function public.record_ai_token_usage(uuid, integer, integer, integer) from public, anon, authenticated;
 grant execute on function public.record_ai_token_usage(uuid, integer, integer, integer) to service_role;
+
+-- Cache hygiene: ephemeral candidates expire after 45 days; even a long-lived
+-- book can retain no more than 120 non-locked terms. Locked future canon terms
+-- are deliberately never removed by this cleanup.
+create or replace function public.prune_translation_memory(p_book_id uuid)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  delete from public.translation_memory_terms
+  where book_id = p_book_id and not locked and expires_at < now();
+
+  delete from public.translation_memory_terms
+  where (book_id, source_term) in (
+    select book_id, source_term
+    from public.translation_memory_terms
+    where book_id = p_book_id and not locked
+    order by last_used_at asc
+    limit greatest((select count(*) from public.translation_memory_terms where book_id = p_book_id) - 120, 0)
+  );
+end;
+$$;
+revoke all on function public.prune_translation_memory(uuid) from public, anon, authenticated;
+grant execute on function public.prune_translation_memory(uuid) to service_role;
+
+create or replace function public.touch_translation_memory(p_book_id uuid, p_terms text[])
+returns void language sql security definer set search_path = public as $$
+  update public.translation_memory_terms
+  set seen_count = seen_count + 1,
+      last_used_at = now(),
+      expires_at = now() + interval '45 days'
+  where book_id = p_book_id and source_term = any(p_terms);
+$$;
+revoke all on function public.touch_translation_memory(uuid, text[]) from public, anon, authenticated;
+grant execute on function public.touch_translation_memory(uuid, text[]) to service_role;
