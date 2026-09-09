@@ -178,7 +178,15 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
   for (let count = 0; count < 1; count += 1) {
     const [job] = await rpc<CrawlJob[]>(env, "claim_crawl_job");
     if (!job) break;
-    await processCrawlJob(env, job).catch((error) => handleFailure(env, "crawl_jobs", job.id, job.attempts, error));
+    const continuation = await processCrawlJob(env, job).catch(async (error) => {
+      await handleFailure(env, "crawl_jobs", job.id, job.attempts, error);
+      return false;
+    });
+    // A backfill is deliberately capped to three pages per queue event, but
+    // continues immediately in a fresh event until the source has no next
+    // chapter. This keeps each fetch bounded without waiting for the next
+    // five-minute translation wake.
+    if (continuation) await enqueueTranslationWork(env);
   }
   // Exactly one upstream stream per Worker invocation. Checkpoints self-wake
   // only after their DB write completes, so no execution owns a long chapter.
@@ -235,7 +243,7 @@ async function scheduleCrawlJobs(env: Env) {
       if (active.length) continue;
       await rest(env, "/rest/v1/crawl_jobs", {
         method: "POST",
-        body: JSON.stringify({ book_id: book.id, status: "queued", source: "schedule", kind: "prefetch", max_chapters: 3 }),
+        body: JSON.stringify({ book_id: book.id, status: "queued", source: "schedule", kind: "backfill", max_chapters: 3 }),
       });
       queued = true;
     } catch (error) {
@@ -247,12 +255,18 @@ async function scheduleCrawlJobs(env: Env) {
   if (queued) await enqueueTranslationWork(env);
 }
 
-async function processCrawlJob(env: Env, job: CrawlJob) {
+async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
   let startUrl = job.start_url;
   if ((job.kind === "prefetch" || job.kind === "backfill") && !startUrl) {
     const latest = await rest<{ source_url: string }[]>(env, `/rest/v1/chapters?book_id=eq.${job.book_id}&select=source_url&order=chapter_number.desc.nullslast&limit=1`);
     if (!latest[0]) throw new Error("Truyện chưa có chương để lấy tiếp.");
     startUrl = (await crawlChapter(env, latest[0].source_url)).nextUrl;
+    // The newest page has no next link: this is a successful no-op, not a
+    // failed crawl that should make the monitor look unhealthy.
+    if (!startUrl) {
+      await done(env, "crawl_jobs", job.id);
+      return false;
+    }
   }
   if (!startUrl) throw new Error("Không tìm được liên kết chương kế tiếp từ nguồn.");
   const chapters: Chapter[] = [];
@@ -270,8 +284,12 @@ async function processCrawlJob(env: Env, job: CrawlJob) {
   if (job.kind === "import" || job.kind === "backfill") await rest(env, `/rest/v1/books?id=eq.${job.book_id}`, { method: "PATCH", body: JSON.stringify({ title: chapters[0].novelTitle, updated_at: new Date().toISOString() }) });
   // Crawling is deliberately isolated from AI. It only stores source_text; a
   // translation job is created later when the reader actually opens a chapter.
-  if (job.kind === "backfill" && next) return continueBackfill(env, job.id, next);
+  if (job.kind === "backfill" && next) {
+    await continueBackfill(env, job.id, next);
+    return true;
+  }
   await done(env, "crawl_jobs", job.id);
+  return false;
 }
 
 async function processTranslationJob(env: Env, job: TranslationJob, translationsByOwner: Map<string, number>): Promise<boolean> {
@@ -618,7 +636,7 @@ async function done(env: Env, table: string, id: string) { await rest(env, `/res
 async function continueBackfill(env: Env, id: string, nextUrl: string) {
   await rest(env, `/rest/v1/crawl_jobs?id=eq.${id}`, {
     method: "PATCH",
-    body: JSON.stringify({ status: "queued", start_url: nextUrl, attempts: 0, next_run_at: new Date(Date.now() + 15_000).toISOString(), locked_at: null, error_message: null }),
+    body: JSON.stringify({ status: "queued", start_url: nextUrl, attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, error_message: null }),
   });
 }
 async function setTranslationChapterStatus(env: Env, jobId: string, status: "queued" | "failed", errorMessage: string | null = null) {
