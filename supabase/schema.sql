@@ -169,6 +169,15 @@ alter table public.translation_jobs drop constraint if exists translation_jobs_s
 alter table public.translation_jobs add constraint translation_jobs_status_check check (status in ('queued', 'running', 'done', 'failed', 'cancelled'));
 create unique index if not exists one_active_translation_job_per_chapter on public.translation_jobs (chapter_id) where status in ('queued', 'running');
 
+-- Cron, reader wake and checkpoint relay can overlap. Keep one upstream AI
+-- stream per owner, with an expiry if Cloudflare ends detached work abruptly.
+create table if not exists public.translation_worker_leases (
+  owner_id uuid primary key references auth.users(id) on delete cascade,
+  locked_until timestamptz not null,
+  updated_at timestamptz not null default now()
+);
+alter table public.translation_worker_leases enable row level security;
+
 -- Crawling never implies translation. Correct legacy rows that were labelled
 -- queued before an actual translation job existed.
 update public.chapters as chapter
@@ -306,7 +315,10 @@ $$;
 
 create or replace function public.claim_translation_job()
 returns setof public.translation_jobs language plpgsql security definer set search_path = public as $$
-declare claimed public.translation_jobs;
+declare
+  claimed public.translation_jobs;
+  candidate_owner uuid;
+  leased_owner uuid;
 begin
   -- A terminated Worker may have already spent an upstream streaming request.
   -- Preserve its chapter checkpoint and require a deliberate user retry rather
@@ -320,12 +332,51 @@ begin
   select * into claimed from public.translation_jobs
   where status = 'queued' and next_run_at <= now()
   order by priority desc, created_at for update skip locked limit 1;
-  if found then
-    update public.translation_jobs set status = 'running', locked_at = now(), attempts = attempts + 1 where id = claimed.id returning * into claimed;
-    return next claimed;
-  end if;
+  if not found then return; end if;
+
+  select book.owner_id into candidate_owner
+  from public.chapters as chapter join public.books as book on book.id = chapter.book_id
+  where chapter.id = claimed.chapter_id;
+  if candidate_owner is null then return; end if;
+
+  -- Covers jobs that began before the lease table existed and avoids a second
+  -- stream while a healthy checkpoint is already running.
+  if exists (
+    select 1
+    from public.translation_jobs as active
+    join public.chapters as active_chapter on active_chapter.id = active.chapter_id
+    join public.books as active_book on active_book.id = active_chapter.book_id
+    where active.status = 'running'
+      and active_book.owner_id = candidate_owner
+      and active.locked_at >= now() - interval '3 minutes'
+  ) then return; end if;
+
+  insert into public.translation_worker_leases as lease (owner_id, locked_until, updated_at)
+  values (candidate_owner, now() + interval '90 seconds', now())
+  on conflict (owner_id) do update
+  set locked_until = excluded.locked_until, updated_at = excluded.updated_at
+  where lease.locked_until < now()
+  returning owner_id into leased_owner;
+  if leased_owner is null then return; end if;
+
+  update public.translation_jobs
+  set status = 'running', locked_at = now(), attempts = attempts + 1
+  where id = claimed.id
+  returning * into claimed;
+  return next claimed;
 end;
 $$;
+
+create or replace function public.release_translation_worker_lease(p_job_id uuid)
+returns void language sql security definer set search_path = public as $$
+  delete from public.translation_worker_leases as lease
+  using public.translation_jobs as job
+  join public.chapters as chapter on chapter.id = job.chapter_id
+  join public.books as book on book.id = chapter.book_id
+  where job.id = p_job_id and lease.owner_id = book.owner_id;
+$$;
+revoke all on function public.release_translation_worker_lease(uuid) from public, anon, authenticated;
+grant execute on function public.release_translation_worker_lease(uuid) to service_role;
 
 -- A chapter is only "queued" while there is an active job that can claim it.
 -- This repairs legacy/cancelled jobs without creating work or touching drafts.

@@ -36,8 +36,9 @@ Không dùng Markdown, JSON, lời dẫn hoặc giải thích.`;
 const outputLanguageGuard = `Trước khi gửi từng phần, tự rà soát đầu ra: chỉ xuất tiếng Việt tự nhiên. Tuyệt đối không chép lại bất kỳ chữ Hán nào, kể cả tên người, địa danh, công pháp, câu thoại, chú thích hay trích dẫn. Hãy chuyển tên riêng sang Hán-Việt; nếu không chắc, vẫn phải phiên âm Hán-Việt thay vì để nguyên chữ Hán.`;
 
 const memoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"person"}] (tối đa 2; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Chỉ lưu thực thể/canon dài hạn: ưu tiên tên người, gia tộc/tông môn, công pháp/chiêu thức, pháp bảo, địa danh và cảnh giới; không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có ghi []).`;
-const firstChunkFormat = `Đúng 3 phần: "TITLE: <tiêu đề Việt>", dòng "${memoryFormat}", một dòng trống rồi nội dung. MEMORY là metadata nội bộ duy nhất được phép có chữ Hán; không lặp lại trong nội dung.`;
-const continuationChunkFormat = `Đúng 2 phần: dòng "${memoryFormat}", một dòng trống rồi phần nội dung dịch nối tiếp. Không TITLE, không lặp lại phần trước.`;
+const focusedMemoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"artifact"}] (tối đa 2; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Nếu đoạn có pháp bảo, binh khí, công pháp, chiêu thức, tông môn/gia tộc hoặc tên riêng chưa nằm trong Canon, bắt buộc chọn tối đa 2 thực thể quan trọng nhất để ghi MEMORY; ưu tiên artifact/technique trước term. Không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có thực thể mới ghi []).`;
+const firstChunkFormat = `Đúng 3 phần: "TITLE: <tiêu đề Việt>", dòng "${focusedMemoryFormat}", một dòng trống rồi nội dung. MEMORY là metadata nội bộ duy nhất được phép có chữ Hán; không lặp lại trong nội dung.`;
+const continuationChunkFormat = `Đúng 2 phần: dòng "${focusedMemoryFormat}", một dòng trống rồi phần nội dung dịch nối tiếp. Không TITLE, không lặp lại phần trước.`;
 
 const hanzi = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 
@@ -45,7 +46,7 @@ function validateContent(content: string, sourceText: string) {
   if (hanzi.test(content)) throw new Error("AI còn để sót chữ Hán trong bản dịch. Checkpoint không được lưu.");
   const sourceLength = sourceText.replace(/\s/g, "").length;
   const translationLength = content.replace(/\s/g, "").length;
-  if (sourceLength >= 500 && translationLength < sourceLength * 0.35) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Checkpoint không được lưu.");
+  if (sourceLength >= 250 && translationLength < sourceLength * 0.35) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Checkpoint không được lưu.");
 }
 
 function hasHanzi(value: string) { return hanzi.test(value); }
@@ -153,10 +154,17 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
   for (let count = 0; count < Math.min(1, limits.maxTranslationsPerCron, maxTranslations); count += 1) {
     const [job] = await rpc<TranslationJob[]>(env, "claim_translation_job");
     if (!job) break;
-    const continuation = await processTranslationJob(env, job, translationsByOwner).catch(async (error) => {
-      await handleFailure(env, "translation_jobs", job.id, job.attempts, error);
-      return false;
-    });
+    let continuation = false;
+    try {
+      continuation = await processTranslationJob(env, job, translationsByOwner).catch(async (error) => {
+        await handleFailure(env, "translation_jobs", job.id, job.attempts, error);
+        return false;
+      });
+    } finally {
+      // Released after every durable checkpoint. A killed invocation simply
+      // lets SQL expire this short lease instead of multiplying streams.
+      await rpc(env, "release_translation_worker_lease", { p_job_id: job.id }).catch((error) => console.error("Translation lease release failed", error instanceof Error ? error.message : "unknown error"));
+    }
     if (continuation) await wakeNextTranslationChunk(env);
   }
 }
@@ -259,7 +267,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
   // checkpoint comfortably below that runtime ceiling; this remains genuine
   // SSE streaming, just in durable sub-chapter slices.
-  const ai = await openTranslationStream(env, { model: settings.ai_model, temperature: 0.2, max_completion_tokens: 900, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
+  const ai = await openTranslationStream(env, { model: settings.ai_model, temperature: 0.2, max_completion_tokens: 560, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
   const streamed = await readOpenAIStream(ai, async (partial) => {
     const draft = cursor === 0 ? parseStreamingTranslation(partial).content : partial.trim();
     if (!draft) return;
@@ -308,10 +316,12 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
 }
 
 function nextSourceChunk(source: string, cursor: number) {
-  const end = Math.min(source.length, cursor + 600);
+  // Finish safely inside Cloudflare's detached-work window while preserving
+  // sentence boundaries for the next checkpoint's prose context.
+  const end = Math.min(source.length, cursor + 380);
   if (end >= source.length) return source.slice(cursor);
   const breakpoint = Math.max(source.lastIndexOf("\n", end), source.lastIndexOf("。", end), source.lastIndexOf("！", end), source.lastIndexOf("？", end));
-  return source.slice(cursor, breakpoint > cursor + 300 ? breakpoint + 1 : end);
+  return source.slice(cursor, breakpoint > cursor + 190 ? breakpoint + 1 : end);
 }
 
 async function loadTranslationMemory(env: Env, bookId: string, chapterNumber: number | null, sourceChunk: string, includePreviousTail: boolean) {
@@ -389,7 +399,7 @@ async function rememberTranslationMemory(env: Env, bookId: string, chapterId: st
 async function openTranslationStream(env: Env, payload: Record<string, unknown>) {
   const endpoint = `${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`;
   const headers = { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` };
-  const withUsage = await fetch(endpoint, { method: "POST", headers, signal: AbortSignal.timeout(25_000), body: JSON.stringify({ ...payload, stream_options: { include_usage: true } }) });
+  const withUsage = await fetch(endpoint, { method: "POST", headers, signal: AbortSignal.timeout(18_000), body: JSON.stringify({ ...payload, stream_options: { include_usage: true } }) });
   if (withUsage.ok) return withUsage;
 
   // Some OpenAI-compatible gateways reject stream_options entirely. Fall back
@@ -399,7 +409,7 @@ async function openTranslationStream(env: Env, payload: Record<string, unknown>)
   if (withUsage.status !== 400 || !/stream_options|include_usage/i.test(errorText)) {
     throw new Error(`AI provider HTTP ${withUsage.status}.`);
   }
-  const fallback = await fetch(endpoint, { method: "POST", headers, signal: AbortSignal.timeout(25_000), body: JSON.stringify(payload) });
+  const fallback = await fetch(endpoint, { method: "POST", headers, signal: AbortSignal.timeout(18_000), body: JSON.stringify(payload) });
   if (!fallback.ok) throw new Error(`AI provider HTTP ${fallback.status}.`);
   return fallback;
 }
