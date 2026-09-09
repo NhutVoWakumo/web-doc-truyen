@@ -326,7 +326,13 @@ async function loadTranslationMemory(env: Env, bookId: string, chapterNumber: nu
     const legacy = await rest<Array<Omit<TranslationMemoryTerm, "kind">>>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,seen_count&order=locked.desc,seen_count.desc,last_used_at.desc&limit=120`);
     terms = legacy.map((term) => ({ ...term, kind: "term" }));
   }
-  const candidateTerms = terms.filter((term) => sourceChunk.includes(term.source_term));
+  const candidateTerms = terms.filter((term) => (
+    sourceChunk.includes(term.source_term)
+    // Legacy rows predate entity kinds. Do not inject tiny unlocked generic
+    // compounds such as 祭阵 as if they were permanent character or technique
+    // names; a deliberately locked two-character canon remains respected.
+    && (term.kind !== "term" || term.source_term.length >= 3 || term.locked)
+ ));
   const matchedTerms: TranslationMemoryTerm[] = [];
   let termChars = 0;
   for (const term of candidateTerms) {
