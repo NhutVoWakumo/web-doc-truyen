@@ -14,6 +14,12 @@ interface ExecutionContext { waitUntil(promise: Promise<unknown>): void; }
 interface TranslationQueueMessage { ack(): void; }
 interface TranslationQueueBatch { messages: TranslationQueueMessage[]; }
 
+// Liveness limits, not a total translation deadline. The provider can take a
+// while to open a healthy SSE stream when busy; after that only a truly silent
+// stream is rejected.
+const AI_STREAM_START_TIMEOUT_MS = 25_000;
+const AI_STREAM_IDLE_TIMEOUT_MS = 20_000;
+
 type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "backfill"; start_url: string | null; max_chapters: number; attempts: number };
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
 type Chapter = { externalId: string; number: number | null; title: string; novelTitle: string; sourceUrl: string; sourceText: string; contentHash: string; nextUrl: string | null };
@@ -120,7 +126,9 @@ const worker = {
         // A consumer owns this event until the checkpoint has persisted. This
         // is deliberately not waitUntil(), so a healthy stream is not killed
         // when the HTTP wake request has already returned.
+        console.info("Translation queue consumer started");
         await runQueue(env, 1);
+        console.info("Translation queue consumer completed");
       } catch (error) {
         console.error("Queue consumer failed", error instanceof Error ? error.message : "unknown error");
       }
@@ -248,6 +256,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   const isRepair = Boolean(chapter.translation_raw_draft);
   const sourceChunk = nextSourceChunk(sourceText, cursor);
   if (!sourceChunk) throw new NonRetriableError("Không tìm thấy phần nội dung cần dịch.");
+  console.info("Translation checkpoint starting", { jobId: job.id, chapterId: chapter.id, cursor, sourceChars: sourceChunk.length, repair: isRepair });
   if (sourceText.length > limits.charsPerChapter) throw new NonRetriableError("Chương quá dài so với giới hạn an toàn; không gọi AI.");
   const [book] = await rest<{ owner_id: string }[]>(env, `/rest/v1/books?id=eq.${chapter.book_id}&select=owner_id`);
   const [settings] = book ? await rest<{ ai_model: string | null; daily_request_limit: number | null; daily_input_char_limit: number | null; translations_per_cron: number | null }[]>(env, `/rest/v1/app_settings?owner_id=eq.${book.owner_id}&select=ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron`) : [];
@@ -294,6 +303,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
     const estimated = Math.min(95, Math.max(2, Math.round(((cursor + sourceChunk.length * 0.85) / sourceText.length) * 100)));
     await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_chunk_draft: draft, translation_progress: estimated }) });
   });
+  console.info("Translation checkpoint stream completed", { jobId: job.id, chapterId: chapter.id, cursor, outputChars: streamed.content.length });
   const raw = streamed.content;
   if (streamed.usage) await recordTokenUsage(env, book.owner_id, streamed.usage);
   if (!raw) throw new Error("AI provider không trả bản dịch.");
@@ -308,6 +318,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
     // answer once. It is never shown to the reader and never repeats source.
     await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_raw_draft: raw, translation_repair_attempts: 1, translation_chunk_draft: null, translation_error: null }) });
     await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, error_message: null }) });
+    console.info("Translation checkpoint queued for Hanzi repair", { jobId: job.id, chapterId: chapter.id, cursor });
     return true;
   }
   if (cursor === 0) validateTitle(parsed.title);
@@ -330,6 +341,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   validateContent(completed, sourceText);
   await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ title: parsed.title, translated_text: completed, translation_draft: null, translation_chunk_draft: null, translation_raw_draft: null, translation_repair_attempts: 0, translation_cursor: 0, translation_title: null, translation_progress: 100, translation_error: null, translation_status: "ready" }) });
   await done(env, "translation_jobs", job.id);
+  console.info("Translation chapter completed", { jobId: job.id, chapterId: chapter.id });
   // The reader queues only N..N+2. Start the next queued chapter promptly,
   // but in a fresh Worker event and never inside this completed stream.
   return hasReadyTranslationJob(env);
@@ -439,7 +451,7 @@ async function fetchWithStreamStartDeadline(endpoint: string, headers: Record<st
   // This deadline covers only connection/first response. Once SSE has begun,
   // readOpenAIStream enforces an idle deadline instead of killing healthy,
   // actively streaming prose after an arbitrary total duration.
-  const timer = setTimeout(() => controller.abort(), 8_000);
+  const timer = setTimeout(() => controller.abort(), AI_STREAM_START_TIMEOUT_MS);
   try {
     return await fetch(endpoint, { method: "POST", headers, signal: controller.signal, body: JSON.stringify(payload) });
   } finally {
@@ -453,6 +465,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   const decoder = new TextDecoder();
   let buffer = "";
   let content = "";
+  let receivedFirstToken = false;
   let usage: TokenUsage | null = null;
   let lastReported = 0;
   const readWithIdleDeadline = async () => {
@@ -460,7 +473,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     try {
       return await Promise.race([
         reader.read(),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("AI stream không có token mới quá 10 giây.")), 10_000); }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("AI stream không có token mới quá 20 giây.")), AI_STREAM_IDLE_TIMEOUT_MS); }),
       ]);
     } finally {
       if (timer) clearTimeout(timer);
@@ -473,7 +486,12 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     try {
       const chunk = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>; usage?: TokenUsage | null };
       const choice = chunk.choices?.[0];
-      content += choice?.delta?.content ?? "";
+      const delta = choice?.delta?.content ?? "";
+      if (delta && !receivedFirstToken) {
+        receivedFirstToken = true;
+        console.info("AI stream received first token");
+      }
+      content += delta;
       if (chunk.usage) usage = chunk.usage;
       return Boolean(choice?.finish_reason);
     } catch {
