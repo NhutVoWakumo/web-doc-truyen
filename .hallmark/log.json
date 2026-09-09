@@ -1,5 +1,12 @@
 [
   {
+    "date": "2026-09-09",
+    "macrostructure": "Workbench",
+    "theme": "Midnight",
+    "enrichment": "none",
+    "brief": "Per-book private translation operations dashboard"
+  },
+  {
     "date": "2026-09-04",
     "macrostructure": "Long Document",
     "theme": "Midnight",

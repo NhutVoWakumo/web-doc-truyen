@@ -1,0 +1,114 @@
+"use client";
+
+import { ArrowLeft, ArrowClockwise, CaretRight, CheckCircle, Pulse, WarningCircle } from "@phosphor-icons/react";
+import type { Session } from "@supabase/supabase-js";
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { getSupabaseBrowserClient } from "@/lib/supabase-browser";
+
+type Status = "idle" | "queued" | "translating" | "ready" | "failed";
+type Attention = { id: string; chapter_number: number | null; title: string; translation_status: Status; translation_progress: number; translation_error: string | null; jobStatus: string | null; attempts: number; jobError: string | null; lockedAt: string | null };
+type Job = { id: string; chapter_id: string; status: string; attempts: number; next_run_at: string; locked_at: string | null; error_message: string | null; created_at: string; finished_at: string | null; chapter?: { chapter_number: number | null; title: string } | null };
+type CrawlJob = { id: string; status: string; kind: string; source: string; attempts: number; created_at: string; error_message: string | null };
+type Monitor = {
+  book: { id: string; title: string; source_domain: string; last_read_number: number | null; updated_at: string };
+  counts: Record<Status, number>;
+  queue: { active: number; queued: number; stale: number; oldestQueuedAt: string | null };
+  attention: Attention[];
+  jobs: Job[];
+  crawlJobs: CrawlJob[];
+  memoryTerms: number;
+  usage: { request_count: number; input_chars: number; prompt_tokens: number; completion_tokens: number; total_tokens: number; token_usage_request_count: number };
+  generatedAt: string;
+};
+
+const formatter = new Intl.NumberFormat("vi-VN");
+const timeFormatter = new Intl.DateTimeFormat("vi-VN", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" });
+
+function headers(session: Session | null) { return { authorization: `Bearer ${session?.access_token ?? ""}` }; }
+function relativeTime(value: string | null) {
+  if (!value) return "—";
+  const minutes = Math.max(0, Math.floor((Date.now() - new Date(value).getTime()) / 60_000));
+  if (minutes < 1) return "vừa xong";
+  if (minutes < 60) return `${minutes} phút trước`;
+  return `${Math.floor(minutes / 60)} giờ trước`;
+}
+function statusLabel(status: Status | string) { return ({ ready: "Đã dịch", translating: "Đang dịch", queued: "Đang chờ", failed: "Lỗi", idle: "Chưa yêu cầu", running: "Đang chạy", done: "Hoàn tất", cancelled: "Đã hủy" } as Record<string, string>)[status] ?? status; }
+
+export function BookMonitorDesk({ bookId }: { bookId: string }) {
+  const supabase = useMemo(() => getSupabaseBrowserClient(), []);
+  const [session, setSession] = useState<Session | null>(null);
+  const [monitor, setMonitor] = useState<Monitor | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [waking, setWaking] = useState(false);
+  const [wakeMessage, setWakeMessage] = useState<string | null>(null);
+
+  const load = useCallback(async (activeSession: Session | null, quiet = false) => {
+    if (!activeSession) return;
+    if (!quiet) setLoading(true);
+    try {
+      const response = await fetch(`/api/books/${bookId}/monitor`, { headers: headers(activeSession), cache: "no-store" });
+      const result = await response.json() as Monitor & { error?: string };
+      if (!response.ok) throw new Error(result.error ?? "Không thể tải bảng theo dõi.");
+      setMonitor(result); setError(null);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Không thể tải bảng theo dõi."); }
+    finally { if (!quiet) setLoading(false); }
+  }, [bookId]);
+
+  useEffect(() => {
+    if (!supabase) return;
+    let alive = true;
+    void supabase.auth.getSession().then(({ data }) => { if (alive) { setSession(data.session); void load(data.session); } });
+    const { data } = supabase.auth.onAuthStateChange((_, next) => { if (alive) { setSession(next); void load(next); } });
+    return () => { alive = false; data.subscription.unsubscribe(); };
+  }, [load, supabase]);
+  useEffect(() => {
+    if (!session) return;
+    const refresh = () => { if (document.visibilityState === "visible") void load(session, true); };
+    const timer = window.setInterval(refresh, 20_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
+  }, [load, session]);
+
+  const wake = async () => {
+    if (!session || waking) return;
+    setWaking(true); setWakeMessage(null);
+    try {
+      const response = await fetch(`/api/books/${bookId}/monitor/wake`, { method: "POST", headers: headers(session), cache: "no-store" });
+      const result = await response.json() as { error?: string; message?: string; cooldownSeconds?: number };
+      if (!response.ok && response.status !== 429) throw new Error(result.error ?? "Không thể đánh thức Worker.");
+      setWakeMessage(result.message ?? (result.cooldownSeconds ? `Hãy chờ ${result.cooldownSeconds} giây.` : "Đã gửi lệnh đánh thức Worker."));
+      window.setTimeout(() => void load(session, true), 1_200);
+    } catch (reason) { setWakeMessage(reason instanceof Error ? reason.message : "Không thể đánh thức Worker."); }
+    finally { setWaking(false); }
+  };
+
+  if (!supabase) return <main className="monitor-shell"><section className="monitor-empty"><WarningCircle size={28} /><h1>Supabase chưa được cấu hình</h1></section></main>;
+  if (!session && !loading) return <main className="monitor-shell"><section className="monitor-empty"><WarningCircle size={28} /><h1>Đăng nhập để xem bảng trực</h1><Link href={`/books/${bookId}`} className="monitor-button">Mở trình đọc</Link></section></main>;
+  if (loading && !monitor) return <main className="monitor-shell"><div className="monitor-skeleton" aria-label="Đang tải bảng theo dõi"><i /><i /><i /><i /></div></main>;
+  if (!monitor) return <main className="monitor-shell"><section className="monitor-empty"><WarningCircle size={28} /><h1>Không thể mở bảng trực</h1><p>{error ?? "Dữ liệu chưa sẵn sàng."}</p><button className="monitor-button" onClick={() => void load(session)}>Thử lại</button></section></main>;
+
+  const hasIssue = monitor.queue.stale > 0 || monitor.counts.failed > 0;
+  const queueLabel = hasIssue ? "Cần can thiệp" : monitor.queue.active ? "Worker đang xử lý" : monitor.queue.queued ? "Có hàng chờ" : "Ổn định";
+  return <main className="monitor-shell">
+    <header className="monitor-header">
+      <div className="monitor-header__title"><Link href={`/books/${bookId}${monitor.book.last_read_number ? `/chapters/${monitor.book.last_read_number}` : ""}`} className="monitor-back"><ArrowLeft size={16} /> Quay lại đọc</Link><p className="monitor-kicker">Bảng trực · {monitor.book.source_domain}</p><h1>{monitor.book.title}</h1><p>Ảnh chụp trạng thái lúc {timeFormatter.format(new Date(monitor.generatedAt))}; tự làm mới khi màn hình đang mở.</p></div>
+      <div className="monitor-header__actions"><button className="monitor-icon-button" title="Làm mới" aria-label="Làm mới" onClick={() => void load(session)}><ArrowClockwise size={18} /></button><button className="monitor-button" disabled={waking} onClick={() => void wake()}>{waking ? "Đang gửi…" : "Đánh thức Worker"}</button></div>
+    </header>
+    {wakeMessage && <p className="monitor-notice" role="status">{wakeMessage}</p>}
+    <section className={`monitor-status ${hasIssue ? "is-issue" : ""}`}><Pulse size={19} /><div><strong>{queueLabel}</strong><span>{monitor.queue.stale ? `${monitor.queue.stale} job chạy quá 3 phút cần kiểm tra.` : monitor.queue.active ? `${monitor.queue.active} job đang tồn tại; Worker sẽ chỉ lấy một stream mỗi lượt.` : "Không có lỗi hoặc job dịch đang kẹt được ghi nhận."}</span></div>{monitor.queue.oldestQueuedAt && <small>Job chờ lâu nhất: {relativeTime(monitor.queue.oldestQueuedAt)}</small>}</section>
+    <section className="monitor-board">
+      <div className="monitor-main">
+        <section className="monitor-frame"><div className="monitor-frame__heading"><div><p className="monitor-kicker">Hàng đợi</p><h2>Luồng dịch gần đây</h2></div><span>{monitor.queue.queued} đang chờ</span></div>{monitor.jobs.length ? <ol className="monitor-job-list">{monitor.jobs.slice(0, 12).map((job) => <li key={job.id}><span className={`monitor-dot is-${job.status}`} /><div><strong>{job.chapter?.chapter_number ? `Chương ${job.chapter.chapter_number}` : "Chương không xác định"}</strong><p>{job.chapter?.title ?? "—"}</p></div><div className="monitor-job-list__meta"><span className={`monitor-pill is-${job.status}`}>{statusLabel(job.status)}</span><small>{job.attempts} lượt · {relativeTime(job.finished_at ?? job.locked_at ?? job.created_at)}</small></div>{job.error_message && <p className="monitor-job-list__error">{job.error_message}</p>}</li>)}</ol> : <div className="monitor-blank">Chưa có job dịch được ghi nhận cho bộ này.</div>}</section>
+        <section className="monitor-frame"><div className="monitor-frame__heading"><div><p className="monitor-kicker">Cần chú ý</p><h2>Chương chưa sẵn sàng</h2></div><span>{monitor.attention.length} hiển thị</span></div>{monitor.attention.length ? <div className="monitor-attention">{monitor.attention.map((chapter) => <Link key={chapter.id} href={`/books/${bookId}/chapters/${chapter.chapter_number ?? ""}`} className="monitor-attention__row"><div><strong>Chương {chapter.chapter_number ?? "—"}</strong><p>{chapter.title}</p>{(chapter.translation_error || chapter.jobError) && <small>{chapter.translation_error ?? chapter.jobError}</small>}</div><div><span className={`monitor-pill is-${chapter.translation_status}`}>{statusLabel(chapter.translation_status)}</span>{chapter.translation_status === "translating" && <b>{chapter.translation_progress}%</b>}<CaretRight size={16} /></div></Link>)}</div> : <div className="monitor-blank"><CheckCircle size={20} /> Không có chương đang chờ, đang dịch hoặc lỗi.</div>}</section>
+      </div>
+      <aside className="monitor-aside">
+        <section className="monitor-frame monitor-counts"><p className="monitor-kicker">Tiến độ bộ truyện</p><h2>{formatter.format(monitor.counts.ready)} <span>đã dịch</span></h2><div className="monitor-counts__bar"><span style={{ width: `${Math.round((monitor.counts.ready / Math.max(1, Object.values(monitor.counts).reduce((sum, count) => sum + count, 0))) * 100)}%` }} /></div><dl><div><dt>Tổng chương</dt><dd>{formatter.format(Object.values(monitor.counts).reduce((sum, count) => sum + count, 0))}</dd></div><div><dt>Đang dịch</dt><dd>{formatter.format(monitor.counts.translating)}</dd></div><div><dt>Đang chờ</dt><dd>{formatter.format(monitor.counts.queued)}</dd></div><div><dt>Lỗi</dt><dd className={monitor.counts.failed ? "is-danger" : ""}>{formatter.format(monitor.counts.failed)}</dd></div></dl></section>
+        <section className="monitor-frame"><p className="monitor-kicker">AI hôm nay</p><h2>Ngân sách đã dùng</h2><dl className="monitor-metrics"><div><dt>Lượt gọi</dt><dd>{formatter.format(monitor.usage.request_count)}</dd></div><div><dt>Token provider trả về</dt><dd>{monitor.usage.token_usage_request_count ? formatter.format(monitor.usage.total_tokens) : "—"}</dd></div><div><dt>Ký tự nguồn</dt><dd>{formatter.format(monitor.usage.input_chars)}</dd></div><div><dt>Memory thuật ngữ</dt><dd>{formatter.format(monitor.memoryTerms)}</dd></div></dl><p className="monitor-help">Token chỉ hiển thị khi provider có trả usage; không suy diễn từ số ký tự.</p></section>
+        <section className="monitor-frame"><p className="monitor-kicker">Crawler</p><h2>Lần chạy gần đây</h2>{monitor.crawlJobs.length ? <ul className="monitor-crawl-list">{monitor.crawlJobs.slice(0, 4).map((job) => <li key={job.id}><span className={`monitor-dot is-${job.status}`} /><div><strong>{statusLabel(job.status)}</strong><small>{job.kind} · {relativeTime(job.created_at)}</small></div></li>)}</ul> : <p className="monitor-help">Chưa có crawler job cho bộ này.</p>}</section>
+      </aside>
+    </section>
+    {error && <p className="monitor-error" role="alert">Lần làm mới gần nhất thất bại: {error}</p>}
+  </main>;
+}

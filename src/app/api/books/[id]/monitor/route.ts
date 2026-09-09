@@ -1,0 +1,80 @@
+import { requireAllowedUser } from "@/lib/access";
+import { NextRequest, NextResponse } from "next/server";
+
+const STALE_AFTER_MS = 3 * 60_000;
+
+type ChapterRow = {
+  id: string;
+  chapter_number: number | null;
+  title: string;
+  translation_status: "idle" | "queued" | "translating" | "ready" | "failed";
+  translation_progress: number;
+  translation_error: string | null;
+  translation_cursor: number;
+};
+
+function vietnamToday() {
+  const parts = new Intl.DateTimeFormat("en", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const value = Object.fromEntries(parts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
+  return `${value.year}-${value.month}-${value.day}`;
+}
+
+export async function GET(request: NextRequest, context: { params: Promise<{ id: string }> }) {
+  try {
+    const user = await requireAllowedUser(request);
+    const { id } = await context.params;
+    const database = user.database;
+    const { data: book, error: bookError } = await database
+      .from("books")
+      .select("id,title,source_domain,last_read_number,updated_at")
+      .eq("id", id)
+      .maybeSingle();
+    if (bookError) throw bookError;
+    if (!book) return NextResponse.json({ error: "Không tìm thấy truyện." }, { status: 404 });
+
+    const [chaptersResult, jobsResult, crawlResult, usageResult, memoryResult] = await Promise.all([
+      database.from("chapters").select("id,chapter_number,title,translation_status,translation_progress,translation_error,translation_cursor").eq("book_id", id).order("chapter_number"),
+      database.from("translation_jobs").select("id,chapter_id,status,attempts,next_run_at,locked_at,error_message,created_at,finished_at,chapters!inner(book_id,chapter_number,title)").eq("chapters.book_id", id).order("created_at", { ascending: false }).limit(20),
+      database.from("crawl_jobs").select("id,status,kind,source,attempts,next_run_at,locked_at,error_message,created_at,finished_at").eq("book_id", id).order("created_at", { ascending: false }).limit(10),
+      database.from("ai_daily_usage").select("request_count,input_chars,prompt_tokens,completion_tokens,total_tokens,token_usage_request_count").eq("owner_id", user.id).eq("usage_date", vietnamToday()).maybeSingle(),
+      database.from("translation_memory_terms").select("source_term", { count: "exact", head: true }).eq("book_id", id),
+    ]);
+    for (const result of [chaptersResult, jobsResult, crawlResult, usageResult, memoryResult]) if (result.error) throw result.error;
+
+    const chapters = (chaptersResult.data ?? []) as ChapterRow[];
+    const jobs = jobsResult.data ?? [];
+    const now = Date.now();
+    const counts = chapters.reduce<Record<ChapterRow["translation_status"], number>>((summary, chapter) => {
+      summary[chapter.translation_status] += 1;
+      return summary;
+    }, { idle: 0, queued: 0, translating: 0, ready: 0, failed: 0 });
+    const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
+    const queuedJobs = activeJobs.filter((job) => job.status === "queued");
+    const staleJobs = jobs.filter((job) => job.status === "running" && job.locked_at && now - new Date(job.locked_at).getTime() > STALE_AFTER_MS);
+    const oldestQueued = queuedJobs.reduce<string | null>((oldest, job) => !oldest || new Date(job.created_at).getTime() < new Date(oldest).getTime() ? job.created_at : oldest, null);
+    const chapterById = new Map(chapters.map((chapter) => [chapter.id, chapter]));
+    const attention = chapters
+      .filter((chapter) => chapter.translation_status === "failed" || chapter.translation_status === "translating" || chapter.translation_status === "queued")
+      .sort((a, b) => (a.translation_status === "failed" ? -1 : 0) - (b.translation_status === "failed" ? -1 : 0) || (a.chapter_number ?? 0) - (b.chapter_number ?? 0))
+      .slice(0, 12)
+      .map((chapter) => {
+        const job = jobs.find((item) => item.chapter_id === chapter.id && (item.status === "running" || item.status === "queued"))
+          ?? jobs.find((item) => item.chapter_id === chapter.id);
+        return { ...chapter, jobStatus: job?.status ?? null, attempts: job?.attempts ?? 0, jobError: job?.error_message ?? null, lockedAt: job?.locked_at ?? null };
+      });
+
+    return NextResponse.json({
+      book,
+      counts,
+      queue: { active: activeJobs.length, queued: queuedJobs.length, stale: staleJobs.length, oldestQueuedAt: oldestQueued },
+      attention,
+      jobs: jobs.map((job) => ({ ...job, chapter: chapterById.get(job.chapter_id) ?? job.chapters })),
+      crawlJobs: crawlResult.data ?? [],
+      memoryTerms: memoryResult.count ?? 0,
+      usage: usageResult.data ?? { request_count: 0, input_chars: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, token_usage_request_count: 0 },
+      generatedAt: new Date().toISOString(),
+    }, { headers: { "cache-control": "no-store" } });
+  } catch (error) {
+    return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể tải bảng theo dõi." }, { status: 400 });
+  }
+}
