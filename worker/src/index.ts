@@ -296,7 +296,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
   // checkpoint comfortably below that runtime ceiling; this remains genuine
   // SSE streaming, just in durable sub-chapter slices.
-  const ai = await openTranslationStream(env, { model: settings.ai_model, temperature: 0.2, max_completion_tokens: 360, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
+  const ai = await openTranslationStream(env, { model: settings.ai_model, temperature: 0.2, max_completion_tokens: 560, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
   const streamed = await readOpenAIStream(ai, async (partial) => {
     const draft = cursor === 0 ? parseStreamingTranslation(partial).content : partial.trim();
     if (!draft) return;
@@ -350,10 +350,10 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
 function nextSourceChunk(source: string, cursor: number) {
   // Finish safely inside Cloudflare's detached-work window while preserving
   // sentence boundaries for the next checkpoint's prose context.
-  const end = Math.min(source.length, cursor + 240);
+  const end = Math.min(source.length, cursor + 500);
   if (end >= source.length) return source.slice(cursor);
   const breakpoint = Math.max(source.lastIndexOf("\n", end), source.lastIndexOf("。", end), source.lastIndexOf("！", end), source.lastIndexOf("？", end));
-  return source.slice(cursor, breakpoint > cursor + 140 ? breakpoint + 1 : end);
+  return source.slice(cursor, breakpoint > cursor + 300 ? breakpoint + 1 : end);
 }
 
 async function loadTranslationMemory(env: Env, bookId: string, chapterNumber: number | null, sourceChunk: string, includePreviousTail: boolean) {
