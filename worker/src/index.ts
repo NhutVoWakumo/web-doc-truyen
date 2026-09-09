@@ -19,6 +19,7 @@ interface TranslationQueueBatch { messages: TranslationQueueMessage[]; }
 // stream is rejected.
 const AI_STREAM_START_TIMEOUT_MS = 25_000;
 const AI_STREAM_IDLE_TIMEOUT_MS = 20_000;
+const CRAWL_EVERY_12_HOURS_CRON = "0 10,22 * * *";
 
 type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "backfill"; start_url: string | null; max_chapters: number; attempts: number };
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
@@ -115,9 +116,14 @@ const worker = {
     }
     return new Response("Not found", { status: 404 });
   },
-  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
-    // Scheduling only enqueues a durable signal; no AI stream is attached to
-    // this short cron request.
+  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
+    // Crawling and translation are intentionally isolated. The 12-hour crawl
+    // only queues source-only work; it never invokes the AI provider.
+    if (event.cron === CRAWL_EVERY_12_HOURS_CRON) {
+      ctx.waitUntil(scheduleCrawlJobs(env));
+      return;
+    }
+    // The frequent schedule is only a durable queue wake for pending work.
     ctx.waitUntil(enqueueTranslationWork(env));
   },
   async queue(batch: TranslationQueueBatch, env: Env) {
@@ -211,6 +217,34 @@ async function recoverStaleTranslations(env: Env) {
     // cursor instead of paying to translate it again.
     await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "failed", translation_chunk_draft: null, translation_error: message }) });
   }));
+}
+
+async function scheduleCrawlJobs(env: Env) {
+  const books = await rest<Array<{ id: string }>>(env, "/rest/v1/books?select=id");
+  let queued = false;
+  for (const book of books) {
+    try {
+      // Imported EPUB/PDF books have no remote chapter URL and must never
+      // accumulate a scheduled crawl failure.
+      const latest = await rest<Array<{ source_url: string | null }>>(env, `/rest/v1/chapters?book_id=eq.${book.id}&select=source_url&order=chapter_number.desc.nullslast&limit=1`);
+      if (!latest[0]?.source_url) continue;
+      // The partial unique index on crawl_jobs remains the final protection
+      // against a race with the manual crawl action. This pre-check avoids
+      // treating a normal in-flight job as an error in operational logs.
+      const active = await rest<Array<{ id: string }>>(env, `/rest/v1/crawl_jobs?book_id=eq.${book.id}&status=in.(queued,running)&select=id&limit=1`);
+      if (active.length) continue;
+      await rest(env, "/rest/v1/crawl_jobs", {
+        method: "POST",
+        body: JSON.stringify({ book_id: book.id, status: "queued", source: "schedule", kind: "prefetch", max_chapters: 3 }),
+      });
+      queued = true;
+    } catch (error) {
+      // A concurrent manual action can win the unique index race. It is safe
+      // to skip; the already-active job will fetch the same newest chapters.
+      console.warn("Scheduled crawl skipped", error instanceof Error ? error.message : "unknown error");
+    }
+  }
+  if (queued) await enqueueTranslationWork(env);
 }
 
 async function processCrawlJob(env: Env, job: CrawlJob) {
