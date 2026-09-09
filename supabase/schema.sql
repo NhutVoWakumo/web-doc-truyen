@@ -59,6 +59,53 @@ alter table public.chapters add column if not exists translation_title text;
 alter table public.chapters add column if not exists translation_progress integer not null default 0;
 alter table public.chapters add column if not exists translation_error text;
 
+-- A deliberately skinny Realtime payload. Publishing chapters directly would
+-- broadcast source_text and large drafts again on every checkpoint. This
+-- mirror is maintained by a database trigger, so the Worker makes no extra
+-- request and readers only receive status/progress/error metadata over WS.
+create table if not exists public.translation_signals (
+  chapter_id uuid primary key references public.chapters(id) on delete cascade,
+  book_id uuid not null references public.books(id) on delete cascade,
+  owner_id uuid not null references auth.users(id) on delete cascade,
+  title text not null,
+  translation_status text not null check (translation_status in ('idle', 'queued', 'translating', 'ready', 'failed')),
+  translation_progress integer not null default 0 check (translation_progress between 0 and 100),
+  translation_error text,
+  updated_at timestamptz not null default now()
+);
+create index if not exists translation_signals_book_idx on public.translation_signals (book_id, updated_at desc);
+
+create or replace function public.sync_translation_signal()
+returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.translation_signals (chapter_id, book_id, owner_id, title, translation_status, translation_progress, translation_error, updated_at)
+  select new.id, new.book_id, book.owner_id, new.title, new.translation_status, new.translation_progress, new.translation_error, now()
+  from public.books as book
+  where book.id = new.book_id
+  on conflict (chapter_id) do update set
+    title = excluded.title,
+    translation_status = excluded.translation_status,
+    translation_progress = excluded.translation_progress,
+    translation_error = excluded.translation_error,
+    updated_at = excluded.updated_at;
+  return new;
+end;
+$$;
+drop trigger if exists sync_translation_signal_after_change on public.chapters;
+create trigger sync_translation_signal_after_change
+after insert or update of title, translation_status, translation_progress, translation_error on public.chapters
+for each row execute function public.sync_translation_signal();
+
+insert into public.translation_signals (chapter_id, book_id, owner_id, title, translation_status, translation_progress, translation_error, updated_at)
+select chapter.id, chapter.book_id, book.owner_id, chapter.title, chapter.translation_status, chapter.translation_progress, chapter.translation_error, now()
+from public.chapters as chapter join public.books as book on book.id = chapter.book_id
+on conflict (chapter_id) do update set
+  title = excluded.title,
+  translation_status = excluded.translation_status,
+  translation_progress = excluded.translation_progress,
+  translation_error = excluded.translation_error,
+  updated_at = excluded.updated_at;
+
 -- Small, replaceable translation memory. This intentionally holds terms only;
 -- chapter prose remains solely in chapters.translated_text and is never copied.
 create table if not exists public.translation_memory_terms (
@@ -198,6 +245,7 @@ alter table public.app_users enable row level security;
 alter table public.provider_models enable row level security;
 alter table public.ai_daily_usage enable row level security;
 alter table public.translation_memory_terms enable row level security;
+alter table public.translation_signals enable row level security;
 
 drop policy if exists "Owners read their books" on public.books;
 drop policy if exists "Users manage their books" on public.books;
@@ -227,6 +275,15 @@ drop policy if exists "Users read their AI usage" on public.ai_daily_usage;
 create policy "Users read their AI usage" on public.ai_daily_usage for select using (auth.uid() = owner_id);
 drop policy if exists "Users read their translation memory" on public.translation_memory_terms;
 create policy "Users read their translation memory" on public.translation_memory_terms for select using (exists (select 1 from public.books where books.id = translation_memory_terms.book_id and books.owner_id = auth.uid()));
+drop policy if exists "Users read their translation signals" on public.translation_signals;
+create policy "Users read their translation signals" on public.translation_signals for select using (auth.uid() = owner_id);
+
+-- Realtime is the primary reader transport; HTTP polling remains a slow
+-- fallback whenever a client cannot establish this channel.
+do $$ begin
+  alter publication supabase_realtime add table public.translation_signals;
+exception when duplicate_object then null;
+end $$;
 
 create or replace function public.claim_crawl_job()
 returns setof public.crawl_jobs language plpgsql security definer set search_path = public as $$

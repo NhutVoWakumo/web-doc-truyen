@@ -55,11 +55,13 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
   const [notice, setNotice] = useState<string | null>(null);
   const [prefetchCycle, setPrefetchCycle] = useState(0);
   const [pageVisible, setPageVisible] = useState(true);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [readingProgress, setReadingProgress] = useState(0);
   const [pipRoot, setPipRoot] = useState<HTMLElement | null>(null);
   const pipSupported = useSyncExternalStore(subscribeDocumentPiP, documentPiPSnapshot, documentPiPServerSnapshot);
   const preferences = useSyncExternalStore(subscribeReaderPreferences, readerPreferencesSnapshot, readerPreferencesServerSnapshot);
   const chapterIdRef = useRef<string | null>(null);
+  const chaptersRef = useRef<ChapterSummary[]>([]);
   const pathnameRef = useRef(pathname);
   const initialChapterNumberRef = useRef(initialChapterNumber);
   const autoKey = useRef<string | null>(null);
@@ -100,6 +102,10 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
   useEffect(() => {
     chapterIdRef.current = chapterId;
   }, [chapterId]);
+
+  useEffect(() => {
+    chaptersRef.current = chapters;
+  }, [chapters]);
 
   useEffect(() => {
     const syncVisibility = () => setPageVisible(document.visibilityState === "visible");
@@ -220,9 +226,9 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     return () => window.cancelAnimationFrame(frame);
   }, [menu, current?.id]);
 
-  const loadChapterDetail = useCallback(async (chapter: ChapterSummary, options: { force?: boolean; display?: boolean } = {}) => {
+  const loadChapterDetail = useCallback(async (chapter: ChapterSummary, options: { force?: boolean; display?: boolean; fromRealtime?: boolean } = {}) => {
     if (!supabase || !session) return null;
-    const { force = false, display = true } = options;
+    const { force = false, display = true, fromRealtime = false } = options;
     const cached = readCachedDetail(session.user.id, chapter.id);
     const cacheMatches = cached
       && cached.title === chapter.title
@@ -241,7 +247,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       setDetail(cached ?? null);
       setContentLoading(true);
     }
-    const includeSource = chapter.translation_status !== "ready";
+    const includeSource = chapter.translation_status !== "ready" && !fromRealtime;
     const response = includeSource
       ? await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,source_text,translated_text,translation_draft,translation_chunk_draft,translation_title,translation_progress,translation_error").eq("id", chapter.id).single()
       : await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,translated_text").eq("id", chapter.id).single();
@@ -251,7 +257,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       if (display && chapterIdRef.current === chapter.id) setContentLoading(false);
       return null;
     }
-    const next = { ...(data as unknown as ChapterDetail), source_text: includeSource ? (data as unknown as ChapterDetail).source_text ?? null : null };
+    const next = { ...(data as unknown as ChapterDetail), source_text: includeSource ? (data as unknown as ChapterDetail).source_text ?? null : cached?.source_text ?? null };
     rememberChapterDetail(session.user.id, next);
     setChapters((items) => items.map((item) => item.id === next.id ? summaryFromDetail(next) : item));
     if (display && chapterIdRef.current === next.id) {
@@ -260,6 +266,35 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     }
     return next;
   }, [session, supabase]);
+
+  useEffect(() => {
+    if (!supabase || !session || !book || !pageVisible) return;
+    const channel = supabase.channel(`translation-signal:${book.id}`)
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "translation_signals", filter: `book_id=eq.${book.id}` }, (payload) => {
+        const signal = payload.new as { chapter_id?: string; title?: string; translation_status?: ChapterSummary["translation_status"]; translation_progress?: number; translation_error?: string | null };
+        const status = signal.translation_status;
+        if (!signal.chapter_id || !status) return;
+        setChapters((items) => items.map((chapter) => chapter.id === signal.chapter_id ? {
+          ...chapter,
+          ...(typeof signal.title === "string" ? { title: signal.title } : {}),
+          translation_status: status,
+          translation_progress: typeof signal.translation_progress === "number" ? signal.translation_progress : chapter.translation_progress,
+          translation_error: signal.translation_error ?? null,
+        } : chapter));
+        if (chapterIdRef.current === signal.chapter_id) {
+          const updated = chaptersRef.current.find((chapter) => chapter.id === signal.chapter_id);
+          if (updated) void loadChapterDetail({
+            ...updated,
+            ...(typeof signal.title === "string" ? { title: signal.title } : {}),
+            translation_status: status,
+            translation_progress: typeof signal.translation_progress === "number" ? signal.translation_progress : updated.translation_progress,
+            translation_error: signal.translation_error ?? null,
+          }, { force: true, display: true, fromRealtime: true });
+        }
+      })
+      .subscribe((status) => setRealtimeConnected(status === "SUBSCRIBED"));
+    return () => { void supabase.removeChannel(channel); };
+  }, [book, loadChapterDetail, pageVisible, session, supabase]);
 
   useEffect(() => {
     if (!current) return;
@@ -358,12 +393,14 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       }
     };
     void check();
-    const interval = window.setInterval(() => void check(), preferences.dataSaver ? 45_000 : 15_000);
+    // Realtime delivers tiny checkpoint signals. Keep the old query only as a
+    // conservative backstop for unsupported or disconnected WebSockets.
+    const interval = window.setInterval(() => void check(), realtimeConnected ? 120_000 : preferences.dataSaver ? 45_000 : 15_000);
     return () => {
       active = false;
       window.clearInterval(interval);
     };
-  }, [current, currentIndex, loadChapterDetail, pageVisible, pendingChapterIds, pendingChapterKey, preferences.dataSaver, session, supabase]);
+  }, [current, currentIndex, loadChapterDetail, pageVisible, pendingChapterIds, pendingChapterKey, preferences.dataSaver, realtimeConnected, session, supabase]);
 
   useEffect(() => {
     if (!current || !book || !session || currentIndex < 0) return;
