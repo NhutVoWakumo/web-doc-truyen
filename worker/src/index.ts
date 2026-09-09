@@ -267,7 +267,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
   // checkpoint comfortably below that runtime ceiling; this remains genuine
   // SSE streaming, just in durable sub-chapter slices.
-  const ai = await openTranslationStream(env, { model: settings.ai_model, temperature: 0.2, max_completion_tokens: 560, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
+  const ai = await openTranslationStream(env, { model: settings.ai_model, temperature: 0.2, max_completion_tokens: 440, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
   const streamed = await readOpenAIStream(ai, async (partial) => {
     const draft = cursor === 0 ? parseStreamingTranslation(partial).content : partial.trim();
     if (!draft) return;
@@ -318,10 +318,10 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
 function nextSourceChunk(source: string, cursor: number) {
   // Finish safely inside Cloudflare's detached-work window while preserving
   // sentence boundaries for the next checkpoint's prose context.
-  const end = Math.min(source.length, cursor + 380);
+  const end = Math.min(source.length, cursor + 300);
   if (end >= source.length) return source.slice(cursor);
   const breakpoint = Math.max(source.lastIndexOf("\n", end), source.lastIndexOf("。", end), source.lastIndexOf("！", end), source.lastIndexOf("？", end));
-  return source.slice(cursor, breakpoint > cursor + 190 ? breakpoint + 1 : end);
+  return source.slice(cursor, breakpoint > cursor + 150 ? breakpoint + 1 : end);
 }
 
 async function loadTranslationMemory(env: Env, bookId: string, chapterNumber: number | null, sourceChunk: string, includePreviousTail: boolean) {
@@ -399,7 +399,7 @@ async function rememberTranslationMemory(env: Env, bookId: string, chapterId: st
 async function openTranslationStream(env: Env, payload: Record<string, unknown>) {
   const endpoint = `${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`;
   const headers = { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` };
-  const withUsage = await fetch(endpoint, { method: "POST", headers, signal: AbortSignal.timeout(18_000), body: JSON.stringify({ ...payload, stream_options: { include_usage: true } }) });
+  const withUsage = await fetchWithStreamStartDeadline(endpoint, headers, { ...payload, stream_options: { include_usage: true } });
   if (withUsage.ok) return withUsage;
 
   // Some OpenAI-compatible gateways reject stream_options entirely. Fall back
@@ -409,9 +409,22 @@ async function openTranslationStream(env: Env, payload: Record<string, unknown>)
   if (withUsage.status !== 400 || !/stream_options|include_usage/i.test(errorText)) {
     throw new Error(`AI provider HTTP ${withUsage.status}.`);
   }
-  const fallback = await fetch(endpoint, { method: "POST", headers, signal: AbortSignal.timeout(18_000), body: JSON.stringify(payload) });
+  const fallback = await fetchWithStreamStartDeadline(endpoint, headers, payload);
   if (!fallback.ok) throw new Error(`AI provider HTTP ${fallback.status}.`);
   return fallback;
+}
+
+async function fetchWithStreamStartDeadline(endpoint: string, headers: Record<string, string>, payload: Record<string, unknown>) {
+  const controller = new AbortController();
+  // This deadline covers only connection/first response. Once SSE has begun,
+  // readOpenAIStream enforces an idle deadline instead of killing healthy,
+  // actively streaming prose after an arbitrary total duration.
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    return await fetch(endpoint, { method: "POST", headers, signal: controller.signal, body: JSON.stringify(payload) });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function readOpenAIStream(response: Response, onProgress: (partial: string) => Promise<void>) {
@@ -422,6 +435,17 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   let content = "";
   let usage: TokenUsage | null = null;
   let lastReported = 0;
+  const readWithIdleDeadline = async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("AI stream không có token mới quá 10 giây.")), 10_000); }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
   const consume = (line: string) => {
     if (!line.startsWith("data:")) return false;
     const data = line.slice(5).trim();
@@ -440,7 +464,14 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   };
   let finished = false;
   while (true) {
-    const { done, value } = await reader.read();
+    let packet: ReadableStreamReadResult<Uint8Array>;
+    try {
+      packet = await readWithIdleDeadline();
+    } catch (error) {
+      await reader.cancel().catch(() => undefined);
+      throw error;
+    }
+    const { done, value } = packet;
     buffer += decoder.decode(value, { stream: !done });
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? "";
