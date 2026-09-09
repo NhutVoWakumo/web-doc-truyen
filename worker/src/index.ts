@@ -315,7 +315,17 @@ function nextSourceChunk(source: string, cursor: number) {
 }
 
 async function loadTranslationMemory(env: Env, bookId: string, chapterNumber: number | null, sourceChunk: string, includePreviousTail: boolean) {
-  const terms = await rest<TranslationMemoryTerm[]>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,kind,seen_count&order=locked.desc,kind.asc,seen_count.desc,last_used_at.desc&limit=120`);
+  let terms: TranslationMemoryTerm[];
+  try {
+    terms = await rest<TranslationMemoryTerm[]>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,kind,seen_count&order=locked.desc,kind.asc,seen_count.desc,last_used_at.desc&limit=120`);
+  } catch (error) {
+    // Deploys and SQL migration are independent. A brief old-schema window
+    // must not block a paid translation job; it simply uses legacy terms until
+    // the migration has completed.
+    console.warn("Translation memory kind unavailable; using legacy terms", error instanceof Error ? error.message : "unknown error");
+    const legacy = await rest<Array<Omit<TranslationMemoryTerm, "kind">>>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,seen_count&order=locked.desc,seen_count.desc,last_used_at.desc&limit=120`);
+    terms = legacy.map((term) => ({ ...term, kind: "term" }));
+  }
   const candidateTerms = terms.filter((term) => sourceChunk.includes(term.source_term));
   const matchedTerms: TranslationMemoryTerm[] = [];
   let termChars = 0;
@@ -349,11 +359,24 @@ async function rememberTranslationMemory(env: Env, bookId: string, chapterId: st
     && (candidate.kind !== "term" || candidate.source.length >= 3)
   ));
   if (!fresh.length) return;
-  await rest(env, "/rest/v1/translation_memory_terms?on_conflict=book_id,source_term", {
-    method: "POST",
-    headers: { Prefer: "resolution=ignore-duplicates" },
-    body: JSON.stringify(fresh.map((candidate) => ({ book_id: bookId, source_term: candidate.source, translated_term: candidate.translation, kind: candidate.kind, confidence: candidate.kind === "term" ? 50 : 70, source_chapter_id: chapterId }))),
-  });
+  const path = "/rest/v1/translation_memory_terms?on_conflict=book_id,source_term";
+  const headers = { Prefer: "resolution=ignore-duplicates" };
+  try {
+    await rest(env, path, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(fresh.map((candidate) => ({ book_id: bookId, source_term: candidate.source, translated_term: candidate.translation, kind: candidate.kind, confidence: candidate.kind === "term" ? 50 : 70, source_chapter_id: chapterId }))),
+    });
+  } catch (error) {
+    // See loadTranslationMemory: keep legacy production databases writable
+    // while a matching migration is being applied.
+    console.warn("Translation memory kind unavailable; writing legacy terms", error instanceof Error ? error.message : "unknown error");
+    await rest(env, path, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(fresh.map((candidate) => ({ book_id: bookId, source_term: candidate.source, translated_term: candidate.translation, confidence: candidate.kind === "term" ? 50 : 70, source_chapter_id: chapterId }))),
+    });
+  }
   await rpc(env, "prune_translation_memory", { p_book_id: bookId });
 }
 
