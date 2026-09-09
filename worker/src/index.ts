@@ -15,8 +15,9 @@ type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "ba
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
 type Chapter = { externalId: string; number: number | null; title: string; novelTitle: string; sourceUrl: string; sourceText: string; contentHash: string; nextUrl: string | null };
 type TokenUsage = { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-type TranslationMemoryTerm = { source_term: string; translated_term: string; locked: boolean };
-type TranslationMemoryCandidate = { source: string; translation: string };
+type TranslationMemoryKind = "person" | "place" | "faction" | "technique" | "artifact" | "realm" | "term";
+type TranslationMemoryTerm = { source_term: string; translated_term: string; locked: boolean; kind: TranslationMemoryKind; seen_count: number };
+type TranslationMemoryCandidate = { source: string; translation: string; kind: TranslationMemoryKind };
 class NonRetriableError extends Error {}
 type SafetyLimits = { requestsPerDay: number; charsPerDay: number; charsPerChapter: number; maxTranslationsPerCron: number };
 function safetyLimits(env: Env): SafetyLimits {
@@ -29,12 +30,14 @@ function safetyLimits(env: Env): SafetyLimits {
 const xianxiaPrompt = `Bạn dịch tiểu thuyết huyền huyễn/tu tiên Trung Quốc sang tiếng Việt như bản truyện đã biên tập.
 Dịch đủ mọi câu, đoạn, thoại, tên riêng và chi tiết; không tóm tắt hay thêm bớt. Không để sót bất kỳ chữ Hán nào.
 Văn tự nhiên, sắc sảo, đúng vai vế; dùng Hán-Việt nhất quán và không đảo thứ tự từ ghép: 神尸 = Thần Thi, 无头神尸 = Vô Đầu Thần Thi, 尸神 = Thi Thần, 剑魂 = Kiếm Hồn, 神尊 = Thần Tôn, 魔宗 = Ma Tông, 丹田 = Đan Điền.
+Tên người, gia tộc/tông môn, địa danh, cảnh giới, công pháp/chiêu thức và pháp bảo là thực thể cố định. Khi đã có Canon, phải dùng chính xác từng chữ và đúng thứ tự của Canon ở mọi lần xuất hiện; không tự đổi biến thể, đảo từ hay Việt hoá khác đi.
 Không dùng Markdown, JSON, lời dẫn hoặc giải thích.`;
 
 const outputLanguageGuard = `Trước khi gửi từng phần, tự rà soát đầu ra: chỉ xuất tiếng Việt tự nhiên. Tuyệt đối không chép lại bất kỳ chữ Hán nào, kể cả tên người, địa danh, công pháp, câu thoại, chú thích hay trích dẫn. Hãy chuyển tên riêng sang Hán-Việt; nếu không chắc, vẫn phải phiên âm Hán-Việt thay vì để nguyên chữ Hán.`;
 
-const firstChunkFormat = `Đúng 3 phần: "TITLE: <tiêu đề Việt>", dòng "MEMORY: [{\"source\":\"từ Hán mới\",\"translation\":\"bản Việt/Hán-Việt\"}]" (tối đa 2; không có ghi []), một dòng trống rồi nội dung. MEMORY là metadata nội bộ duy nhất được phép có chữ Hán; không lặp lại trong nội dung.`;
-const continuationChunkFormat = `Chỉ trả phần nội dung dịch nối tiếp. Không TITLE, không lặp lại phần trước.`;
+const memoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"person"}] (tối đa 2; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Chỉ lưu thực thể/canon dài hạn: ưu tiên tên người, gia tộc/tông môn, công pháp/chiêu thức, pháp bảo, địa danh và cảnh giới; không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có ghi []).`;
+const firstChunkFormat = `Đúng 3 phần: "TITLE: <tiêu đề Việt>", dòng "${memoryFormat}", một dòng trống rồi nội dung. MEMORY là metadata nội bộ duy nhất được phép có chữ Hán; không lặp lại trong nội dung.`;
+const continuationChunkFormat = `Đúng 2 phần: dòng "${memoryFormat}", một dòng trống rồi phần nội dung dịch nối tiếp. Không TITLE, không lặp lại phần trước.`;
 
 const hanzi = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 
@@ -71,11 +74,16 @@ function parseMemoryCandidates(value: string | undefined): TranslationMemoryCand
       if (!row || typeof row !== "object") return [];
       const source = "source" in row && typeof row.source === "string" ? row.source.trim() : "";
       const translation = "translation" in row && typeof row.translation === "string" ? row.translation.trim() : "";
-      return source && translation ? [{ source, translation }] : [];
+      const kind = "kind" in row && typeof row.kind === "string" ? row.kind : "term";
+      return source && translation && isTranslationMemoryKind(kind) ? [{ source, translation, kind }] : [];
     }).slice(0, 2);
   } catch {
     return [];
   }
+}
+
+function isTranslationMemoryKind(value: string): value is TranslationMemoryKind {
+  return ["person", "place", "faction", "technique", "artifact", "realm", "term"].includes(value);
 }
 
 function clampLimit(value: number | null | undefined, fallback: number, min: number, max: number) {
@@ -240,12 +248,14 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // is materially more resilient than waiting for an entire long chapter and
   // avoids the provider/proxy 504s seen with buffered responses.
   const priorTail = cursor > 0 ? chapter.translation_draft?.slice(-700) : null;
-  const memory = cursor === 0 && !isRepair ? await loadTranslationMemory(env, chapter.book_id, chapter.chapter_number, sourceChunk) : null;
+  // A chapter is checkpointed in small streaming slices. Learn and apply canon
+  // per slice so a name introduced halfway through a chapter is not lost.
+  const memory = !isRepair ? await loadTranslationMemory(env, chapter.book_id, chapter.chapter_number, sourceChunk, cursor === 0) : null;
   const chunkInstruction = isRepair
     ? `${cursor === 0 ? firstChunkFormat : continuationChunkFormat}\n${outputLanguageGuard}\n\nBản nháp dưới đây đã dịch gần đúng nhưng còn sót chữ Hán. Viết lại nguyên vẹn, không tóm tắt, giữ đúng định dạng; chỉ thay mọi chữ Hán bằng tiếng Việt/Hán-Việt.\n\nBản nháp cần sửa:\n${chapter.translation_raw_draft}`
     : cursor === 0
     ? `${firstChunkFormat}\n${outputLanguageGuard}${memory?.instruction ?? ""}\n\nTiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceChunk}`
-    : `${continuationChunkFormat}\n${outputLanguageGuard}${priorTail ? `\n\nĐoạn Việt ngay trước đó để giữ mạch văn (không lặp lại):\n${priorTail}` : ""}\n\nPhần gốc cần dịch tiếp:\n${sourceChunk}`;
+    : `${continuationChunkFormat}\n${outputLanguageGuard}${memory?.instruction ?? ""}${priorTail ? `\n\nĐoạn Việt ngay trước đó để giữ mạch văn (không lặp lại):\n${priorTail}` : ""}\n\nPhần gốc cần dịch tiếp:\n${sourceChunk}`;
   // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
   // checkpoint comfortably below that runtime ceiling; this remains genuine
   // SSE streaming, just in durable sub-chapter slices.
@@ -259,7 +269,10 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   const raw = streamed.content;
   if (streamed.usage) await recordTokenUsage(env, book.owner_id, streamed.usage);
   if (!raw) throw new Error("AI provider không trả bản dịch.");
-  const parsed = cursor === 0 ? parseStreamingTranslation(raw) : { title: chapter.translation_title ?? "", content: raw.trim(), memories: [] };
+  const checkpoint = parseStreamingTranslation(raw);
+  // Preserve resilience with providers that occasionally omit optional
+  // metadata on a continuation; an omitted MEMORY must not discard prose.
+  const parsed = cursor === 0 ? checkpoint : { title: chapter.translation_title ?? "", content: checkpoint.content || raw.trim(), memories: checkpoint.memories };
   if (!parsed.content) throw new Error("AI trả thiếu nội dung bản dịch.");
   const hasResidualHanzi = hasHanzi(parsed.title) || hasHanzi(parsed.content);
   if (hasResidualHanzi && !isRepair && (chapter.translation_repair_attempts ?? 0) < 1) {
@@ -271,7 +284,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   }
   if (cursor === 0) validateTitle(parsed.title);
   validateContent(parsed.content, sourceChunk);
-  if (cursor === 0 && !isRepair) {
+  if (!isRepair) {
     await rememberTranslationMemory(env, chapter.book_id, chapter.id, sourceChunk, parsed.memories, memory?.matchedTerms ?? []).catch((error) => {
       // Memory is an optional cache. A cache-write failure must never discard
       // an otherwise valid checkpoint or create a paid retry.
@@ -301,22 +314,22 @@ function nextSourceChunk(source: string, cursor: number) {
   return source.slice(cursor, breakpoint > cursor + 300 ? breakpoint + 1 : end);
 }
 
-async function loadTranslationMemory(env: Env, bookId: string, chapterNumber: number | null, sourceChunk: string) {
-  const terms = await rest<TranslationMemoryTerm[]>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked&order=locked.desc,last_used_at.desc&limit=120`);
+async function loadTranslationMemory(env: Env, bookId: string, chapterNumber: number | null, sourceChunk: string, includePreviousTail: boolean) {
+  const terms = await rest<TranslationMemoryTerm[]>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,kind,seen_count&order=locked.desc,kind.asc,seen_count.desc,last_used_at.desc&limit=120`);
   const candidateTerms = terms.filter((term) => sourceChunk.includes(term.source_term));
   const matchedTerms: TranslationMemoryTerm[] = [];
   let termChars = 0;
   for (const term of candidateTerms) {
     const lineLength = term.source_term.length + term.translated_term.length + 5;
-    if (matchedTerms.length >= 8 || termChars + lineLength > 190) break;
+    if (matchedTerms.length >= 10 || termChars + lineLength > 310) break;
     matchedTerms.push(term);
     termChars += lineLength;
   }
-  const previous = chapterNumber == null ? [] : await rest<Array<{ translated_text: string }>>(env, `/rest/v1/chapters?book_id=eq.${bookId}&chapter_number=lt.${chapterNumber}&translated_text=not.is.null&select=translated_text&order=chapter_number.desc&limit=1`);
-  const tail = previous[0]?.translated_text.slice(-180).trim();
+  const previous = !includePreviousTail || chapterNumber == null ? [] : await rest<Array<{ translated_text: string }>>(env, `/rest/v1/chapters?book_id=eq.${bookId}&chapter_number=lt.${chapterNumber}&translated_text=not.is.null&select=translated_text&order=chapter_number.desc&limit=1`);
+  const tail = previous[0]?.translated_text.slice(-420).trim();
   const pieces = [
     tail ? `\n\nNgữ cảnh cuối chương trước (chỉ để giữ mạch, không lặp lại):\n${tail}` : "",
-    matchedTerms.length ? `\n\nCanon của truyện — bắt buộc dùng đúng các bản dịch này nếu xuất hiện:\n${matchedTerms.map((term) => `- ${term.source_term} = ${term.translated_term}`).join("\n")}` : "",
+    matchedTerms.length ? `\n\nCanon của truyện — bắt buộc dùng đúng chính tả và thứ tự từ này nếu xuất hiện:\n${matchedTerms.map((term) => `- [${term.kind}] ${term.source_term} = ${term.translated_term}`).join("\n")}` : "",
   ];
   return { instruction: pieces.join(""), matchedTerms };
 }
@@ -331,12 +344,15 @@ async function rememberTranslationMemory(env: Env, bookId: string, chapterId: st
     && !hasHanzi(candidate.translation)
     && candidate.source.length >= 2 && candidate.source.length <= 16
     && candidate.translation.length >= 2 && candidate.translation.length <= 60
+    // Two-character generic compounds create noisy canon (for example, a
+    // ritual verb). Short names should be categorized as an entity instead.
+    && (candidate.kind !== "term" || candidate.source.length >= 3)
   ));
   if (!fresh.length) return;
   await rest(env, "/rest/v1/translation_memory_terms?on_conflict=book_id,source_term", {
     method: "POST",
     headers: { Prefer: "resolution=ignore-duplicates" },
-    body: JSON.stringify(fresh.map((candidate) => ({ book_id: bookId, source_term: candidate.source, translated_term: candidate.translation, confidence: 50, source_chapter_id: chapterId }))),
+    body: JSON.stringify(fresh.map((candidate) => ({ book_id: bookId, source_term: candidate.source, translated_term: candidate.translation, kind: candidate.kind, confidence: candidate.kind === "term" ? 50 : 70, source_chapter_id: chapterId }))),
   });
   await rpc(env, "prune_translation_memory", { p_book_id: bookId });
 }

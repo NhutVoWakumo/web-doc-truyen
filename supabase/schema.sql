@@ -121,7 +121,10 @@ create table if not exists public.translation_memory_terms (
   created_at timestamptz not null default now(),
   primary key (book_id, source_term)
 );
-create index if not exists translation_memory_terms_book_active_idx on public.translation_memory_terms (book_id, locked desc, last_used_at desc);
+alter table public.translation_memory_terms add column if not exists kind text not null default 'term';
+alter table public.translation_memory_terms drop constraint if exists translation_memory_terms_kind_check;
+alter table public.translation_memory_terms add constraint translation_memory_terms_kind_check check (kind in ('person', 'place', 'faction', 'technique', 'artifact', 'realm', 'term'));
+create index if not exists translation_memory_terms_book_canon_idx on public.translation_memory_terms (book_id, locked desc, kind, seen_count desc, last_used_at desc);
 
 create table if not exists public.crawl_jobs (
   id uuid primary key default gen_random_uuid(),
@@ -431,7 +434,9 @@ begin
     select book_id, source_term
     from public.translation_memory_terms
     where book_id = p_book_id and not locked
-    order by last_used_at asc
+    order by
+      case kind when 'term' then 1 else 0 end asc,
+      last_used_at asc
     limit greatest((select count(*) from public.translation_memory_terms where book_id = p_book_id) - 120, 0)
   );
 end;
