@@ -243,6 +243,26 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       return cached;
     }
 
+    // A translation signal only contains status/progress, never the current
+    // Vietnamese draft. Replacing the cached detail with that partial row
+    // made the renderer fall back to source_text (Chinese) until its next
+    // full fetch. Keep the reader's durable draft on these tiny updates.
+    if (fromRealtime && cached && chapter.translation_status !== "ready") {
+      const next: ChapterDetail = {
+        ...cached,
+        title: chapter.title,
+        translation_status: chapter.translation_status,
+        translation_progress: chapter.translation_progress,
+        translation_error: chapter.translation_error,
+      };
+      rememberChapterDetail(session.user.id, next);
+      if (display && chapterIdRef.current === next.id) {
+        setDetail(next);
+        setContentLoading(false);
+      }
+      return next;
+    }
+
     if (display && chapterIdRef.current === chapter.id) {
       setDetail(cached ?? null);
       setContentLoading(true);
@@ -257,7 +277,13 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       if (display && chapterIdRef.current === chapter.id) setContentLoading(false);
       return null;
     }
-    const next = { ...(data as unknown as ChapterDetail), source_text: includeSource ? (data as unknown as ChapterDetail).source_text ?? null : cached?.source_text ?? null };
+    // The compact ready/realtime query intentionally omits drafts. Merge it
+    // over cache so an omitted field never erases Vietnamese content.
+    const next = {
+      ...cached,
+      ...(data as unknown as ChapterDetail),
+      source_text: includeSource ? (data as unknown as ChapterDetail).source_text ?? cached?.source_text ?? null : cached?.source_text ?? null,
+    } as ChapterDetail;
     rememberChapterDetail(session.user.id, next);
     setChapters((items) => items.map((item) => item.id === next.id ? summaryFromDetail(next) : item));
     if (display && chapterIdRef.current === next.id) {
