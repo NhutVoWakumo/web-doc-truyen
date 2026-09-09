@@ -14,3 +14,12 @@ enabled = true
 
 [triggers]
 crons = ["*/5 * * * *"]
+
+[[queues.producers]]
+binding = "TRANSLATION_QUEUE"
+queue = "tang-thu-cac-translations"
+
+[[queues.consumers]]
+queue = "tang-thu-cac-translations"
+max_batch_size = 1
+max_batch_timeout = 1

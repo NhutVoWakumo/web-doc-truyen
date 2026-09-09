@@ -7,9 +7,12 @@ interface Env {
   CRAWL_BRIDGE_URL: string;
   CRAWL_BRIDGE_SECRET: string;
   AI_SAFETY_MODE?: string;
+  TRANSLATION_QUEUE: { send(message: { kind: "translation" }): Promise<void> };
 }
 interface ScheduledEvent { readonly cron: string; readonly scheduledTime: number; }
 interface ExecutionContext { waitUntil(promise: Promise<unknown>): void; }
+interface TranslationQueueMessage { ack(): void; }
+interface TranslationQueueBatch { messages: TranslationQueueMessage[]; }
 
 type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "backfill"; start_url: string | null; max_chapters: number; attempts: number };
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
@@ -101,13 +104,30 @@ const worker = {
     // Worker URL alone cannot spend AI budget or start arbitrary work.
     if (url.pathname === "/run" && request.method === "POST") {
       if (!env.CRAWL_BRIDGE_SECRET || !constantTimeEqual(request.headers.get("x-crawl-bridge-secret") ?? "", env.CRAWL_BRIDGE_SECRET)) return new Response("Not found", { status: 404 });
-      ctx.waitUntil(runQueue(env, 1));
+      await enqueueTranslationWork(env);
       return json({ accepted: true }, 202);
     }
     return new Response("Not found", { status: 404 });
   },
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(runQueue(env));
+    // Scheduling only enqueues a durable signal; no AI stream is attached to
+    // this short cron request.
+    ctx.waitUntil(enqueueTranslationWork(env));
+  },
+  async queue(batch: TranslationQueueBatch, env: Env) {
+    for (const message of batch.messages) {
+      try {
+        // A consumer owns this event until the checkpoint has persisted. This
+        // is deliberately not waitUntil(), so a healthy stream is not killed
+        // when the HTTP wake request has already returned.
+        await runQueue(env, 1);
+      } catch (error) {
+        console.error("Queue consumer failed", error instanceof Error ? error.message : "unknown error");
+      }
+      // Job state is durable in Supabase. Do not let infrastructure retries
+      // replay an upstream call after a provider may already have charged it.
+      message.ack();
+    }
   },
 };
 
@@ -555,20 +575,17 @@ async function setTranslationChapterStatus(env: Env, jobId: string, status: "que
 }
 
 async function wakeNextTranslationChunk(env: Env) {
-  if (!env.CRAWL_BRIDGE_URL || !env.CRAWL_BRIDGE_SECRET) return;
   try {
-    // A direct Worker-to-self chain is eventually dropped by Cloudflare. The
-    // authenticated Vercel relay starts a fresh, independent Worker request.
-    await fetch(new URL("/api/internal/wake-worker", env.CRAWL_BRIDGE_URL), {
-      method: "POST",
-      headers: { "x-crawl-bridge-secret": env.CRAWL_BRIDGE_SECRET },
-      signal: AbortSignal.timeout(5_000),
-    });
+    await enqueueTranslationWork(env);
   } catch (error) {
-    // The durable queued checkpoint will be claimed by the 5-minute cron if
-    // self-wake is briefly unavailable; it is never retried as a full call.
-    console.error("Checkpoint relay wake failed", error instanceof Error ? error.message : "unknown error");
+    // The durable queued checkpoint will still be claimed by the 5-minute
+    // cron signal. It is never retried here as a paid AI call.
+    console.error("Checkpoint queue wake failed", error instanceof Error ? error.message : "unknown error");
   }
+}
+
+async function enqueueTranslationWork(env: Env) {
+  await env.TRANSLATION_QUEUE.send({ kind: "translation" });
 }
 
 async function hasReadyTranslationJob(env: Env) {
