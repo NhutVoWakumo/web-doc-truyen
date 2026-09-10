@@ -67,12 +67,23 @@ function validateTitle(title: string) {
 
 function parseStreamingTranslation(value: string) {
   const normalized = value.trim().replace(/^```\w*\s*/i, "").replace(/\s*```$/i, "");
-  const separator = normalized.search(/\r?\n\s*\r?\n/);
-  const header = separator >= 0 ? normalized.slice(0, separator) : normalized;
-  const title = (header.match(/^TITLE\s*:\s*(.+)$/im)?.[1] ?? "").trim();
-  const memoryLine = header.match(/^MEMORY\s*:\s*(\[[\s\S]*\])\s*$/im)?.[1];
+  // Metadata is emitted as separate lines, often with a blank line between
+  // TITLE and MEMORY. Splitting at the first blank line used to make MEMORY
+  // look like reader-facing prose. Aside from flashing in the UI, its Hanzi
+  // then tripped the content validator and needlessly failed the checkpoint.
+  let remaining = normalized;
+  const titleMatch = remaining.match(/^TITLE\s*:\s*(.+?)(?:\r?\n|$)/i);
+  const title = titleMatch?.[1]?.trim() ?? "";
+  if (titleMatch) remaining = remaining.slice(titleMatch[0].length);
+  // Do not require perfectly formatted JSON to hide an in-progress metadata
+  // line from streaming drafts. Only a completed JSON array is persisted as
+  // memory candidates below.
+  const memoryMatch = remaining.match(/^(?:\r?\n)*MEMORY\s*:\s*(\[[^\r\n]*\])\s*(?:\r?\n|$)/i);
+  const memoryLine = memoryMatch?.[1];
+  if (memoryMatch) remaining = remaining.slice(memoryMatch[0].length);
+  else remaining = remaining.replace(/^(?:\r?\n)*MEMORY\s*:[^\r\n]*(?:\r?\n|$)/i, "");
   const memories = parseMemoryCandidates(memoryLine);
-  const content = separator >= 0 ? normalized.slice(separator).trim() : "";
+  const content = remaining.trim();
   return { title, content, memories };
 }
 
