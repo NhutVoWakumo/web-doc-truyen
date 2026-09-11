@@ -684,6 +684,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
           preferences={preferences}
           pipWindow={pipRoot.ownerDocument.defaultView!}
           onOpenChapter={openChapter}
+          onRetry={() => void translate()}
           onClose={() => pipRoot.ownerDocument.defaultView?.close()}
         />,
         pipRoot,
@@ -692,7 +693,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
   );
 }
 
-function FloatingReader({ chapter, detail, previous, next, preferences, pipWindow, onOpenChapter, onClose }: {
+function FloatingReader({ chapter, detail, previous, next, preferences, pipWindow, onOpenChapter, onRetry, onClose }: {
   chapter: ChapterSummary;
   detail: ChapterDetail | null;
   previous?: ChapterSummary;
@@ -700,6 +701,7 @@ function FloatingReader({ chapter, detail, previous, next, preferences, pipWindo
   preferences: ReturnType<typeof readerPreferencesSnapshot>;
   pipWindow: Window;
   onOpenChapter: (chapter: ChapterSummary) => void;
+  onRetry: () => void;
   onClose: () => void;
 }) {
   const [pipWidth, setPipWidth] = useState(() => pipWindow.innerWidth);
@@ -743,6 +745,7 @@ function FloatingReader({ chapter, detail, previous, next, preferences, pipWindo
     <section className="reader-pip__document">
       <h1>{cleanTitle(detail?.translation_title ?? chapter.title)}</h1>
       {chapter.translation_status === "translating" && <p className="reader-pip__state">Đang dịch — {detail?.translation_progress ?? chapter.translation_progress ?? 1}%</p>}
+      {chapter.translation_status === "failed" && <div role="alert" className="reader-pip__state"><strong>Dịch chưa hoàn tất.</strong>{detail?.translation_error ? ` ${detail.translation_error}` : ""}<button type="button" onClick={onRetry}>Dịch lại</button></div>}
       <article className="reader-pip__content whitespace-pre-line" style={{ fontFamily: readerFontStack(preferences.font), fontSize: `${fontSize}px` }}>{content}</article>
       <nav className="reader-pip__nav"><button disabled={!previous} onClick={() => previous && onOpenChapter(previous)}><ArrowLeft size={17} /> Trước</button><button disabled={!next} onClick={() => next && onOpenChapter(next)}>Sau <ArrowRight size={17} /></button></nav>
     </section>
