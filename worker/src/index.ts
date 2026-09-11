@@ -235,7 +235,10 @@ async function recoverStaleTranslations(env: Env) {
   // Reclaiming it as queued causes the same full AI call to repeat forever.
   // Fail closed instead; the reader exposes the error and requires an explicit
   // retry, protecting both the reading flow and the daily token budget.
-  const cutoff = new Date(Date.now() - 3 * 60_000).toISOString();
+  // `locked_at` is refreshed by streaming progress below. A long chapter may
+  // legitimately span many checkpoints; only a job with no durable heartbeat
+  // for this whole window is considered abandoned.
+  const cutoff = new Date(Date.now() - 12 * 60_000).toISOString();
   const stale = await rest<Array<{ id: string; chapter_id: string }>>(env, `/rest/v1/translation_jobs?status=eq.running&locked_at=lt.${encodeURIComponent(cutoff)}&select=id,chapter_id&limit=12`);
   const message = "Lượt dịch bị ngắt giữa chừng; không tự thử lại để tránh tốn token. Hãy bấm ‘Thử dịch lại’ khi sẵn sàng.";
   await Promise.all(stale.map(async (job) => {
@@ -388,6 +391,10 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
     if (!draft) return;
     const estimated = Math.min(95, Math.max(2, Math.round(((cursor + sourceChunk.length * 0.85) / sourceText.length) * 100)));
     await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_chunk_draft: draft, translation_progress: estimated }) });
+    // A persisted partial is a durable liveness signal. Keep the claim fresh
+    // so the five-minute Cron never mistakes a healthy long stream for a
+    // dead Worker and marks it failed mid-chapter.
+    await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}&status=eq.running`, { method: "PATCH", body: JSON.stringify({ locked_at: new Date().toISOString() }) });
   });
   console.info("Translation checkpoint stream completed", { jobId: job.id, chapterId: chapter.id, cursor, outputChars: streamed.content.length });
   const raw = streamed.content;
