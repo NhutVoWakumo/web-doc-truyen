@@ -49,16 +49,23 @@ function parse(html: string, url: URL): CrawledChapter | null {
 }
 
 function parsePiaotia(html: string, url: URL): CrawledChapter | null {
+  // Some Piaotia responses omit/alter the h1 while preserving the document
+  // title. The old h1-only parser still stored the body but lost the chapter
+  // number, leaving otherwise valid chapters invisible in the reader.
   const heading = clean(first(html, /<h1[^>]*>([\s\S]*?)<\/h1>/i) ?? "");
-  const title = heading.match(/第\s*\d+\s*章.*$/)?.[0] ?? "Chương chưa có tiêu đề";
-  const novelTitle = clean(heading.slice(0, Math.max(0, heading.indexOf(title)))) || "Truyện chưa có tên";
+  const documentTitle = clean(first(html, /<title[^>]*>([\s\S]*?)<\/title>/i) ?? "");
+  const titleSource = heading || documentTitle;
+  const chapterMatch = titleSource.match(/第\s*(\d+)\s*章\s*([^,，\n]*?)(?=\s*(?:,|，|PT文学|$))/);
+  const number = chapterMatch ? Number(chapterMatch[1]) : null;
+  const title = chapterMatch ? `第${number}章${chapterMatch[2] ? ` ${chapterMatch[2].trim()}` : ""}` : "Chương chưa có tiêu đề";
+  const novelTitle = clean(titleSource.slice(0, chapterMatch?.index ?? 0).replace(/[\s,，]+$/, "")) || "Truyện chưa có tên";
   // Piaotia puts the chapter body directly after its final advertising table,
   // rather than in a semantic content container.
   const sourceText = clean(first(html, /<\/table>\s*<br\s*\/?>([\s\S]*?)<\/div>\s*<!--/i) ?? "");
   const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
   const nextHref = first(html, /\bnext_page\s*=\s*["']([^"']+)/i) ?? first(html, /<a[^>]+href=["']([^"']+)["'][^>]*>\s*下一章\s*<\/a>/i);
   if (!externalId || sourceText.length < 80) return null;
-  return { externalId, number: Number(title.match(/第\s*(\d+)\s*章/)?.[1]) || null, title, novelTitle, sourceUrl: url.toString(), sourceText, nextUrl: nextHref ? new URL(nextHref, url).toString() : null };
+  return { externalId, number, title, novelTitle, sourceUrl: url.toString(), sourceText, nextUrl: nextHref ? new URL(nextHref, url).toString() : null };
 }
 
 function isSupportedSource(url: URL) {
