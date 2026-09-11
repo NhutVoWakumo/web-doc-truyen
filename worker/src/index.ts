@@ -125,6 +125,14 @@ const worker = {
       await enqueueTranslationWork(env);
       return json({ accepted: true }, 202);
     }
+    // This uses the exact same scheduler function as the 12-hour Cron trigger.
+    // It is intentionally secret-protected so the owner can verify or run a
+    // source-only catch-up without waiting until the next scheduled window.
+    if (url.pathname === "/run-crawl-schedule" && request.method === "POST") {
+      if (!env.CRAWL_BRIDGE_SECRET || !constantTimeEqual(request.headers.get("x-crawl-bridge-secret") ?? "", env.CRAWL_BRIDGE_SECRET)) return new Response("Not found", { status: 404 });
+      await scheduleCrawlJobs(env);
+      return json({ accepted: true, scheduled: true }, 202);
+    }
     return new Response("Not found", { status: 404 });
   },
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
