@@ -597,6 +597,15 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
             )}
           </div>
 
+          {current.translation_status === "failed" && (
+            <div role="alert" className="reader-notice flex flex-wrap items-center justify-between gap-3">
+              <span><strong>Dịch chương này chưa hoàn tất.</strong>{renderedDetail?.translation_error ? ` ${renderedDetail.translation_error}` : " Bạn có thể thử lại ngay; phần checkpoint hợp lệ sẽ được giữ lại."}</span>
+              <button type="button" disabled={busy} onClick={() => void translate()} className="reader-primary-action shrink-0">
+                {busy ? "Đang khôi phục…" : "Dịch lại chương này"}
+              </button>
+            </div>
+          )}
+
           {contentLoading && !renderedDetail
             ? <ContentSkeleton />
             : <article
