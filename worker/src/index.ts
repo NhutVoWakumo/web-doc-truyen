@@ -268,6 +268,14 @@ async function scheduleCrawlJobs(env: Env) {
 
 async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
   let startUrl = job.start_url;
+  // Some mirrors occasionally omit chapter metadata while still serving a
+  // valid body and next link. For sequential prefetch/backfill jobs we can
+  // safely preserve a visible order from the last known chapter instead of
+  // creating an invisible `chapter_number = null` record.
+  const [latestNumber] = job.kind === "import"
+    ? []
+    : await rest<Array<{ chapter_number: number | null }>>(env, `/rest/v1/chapters?book_id=eq.${job.book_id}&chapter_number=not.is.null&select=chapter_number&order=chapter_number.desc&limit=1`);
+  const inferredStartNumber = latestNumber?.chapter_number != null ? latestNumber.chapter_number + 1 : null;
   if ((job.kind === "prefetch" || job.kind === "backfill") && !startUrl) {
     const latest = await rest<{ source_url: string }[]>(env, `/rest/v1/chapters?book_id=eq.${job.book_id}&select=source_url&order=chapter_number.desc.nullslast&limit=1`);
     if (!latest[0]) throw new Error("Truyện chưa có chương để lấy tiếp.");
@@ -290,7 +298,7 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
   if (!chapters.length) throw new Error("Nguồn không trả về chương mới.");
   await rest(env, "/rest/v1/chapters?on_conflict=book_id,external_id", {
     method: "POST", headers: { Prefer: "resolution=ignore-duplicates,return=representation" },
-    body: JSON.stringify(chapters.map((chapter) => ({ book_id: job.book_id, external_id: chapter.externalId, chapter_number: chapter.number, title: chapter.title, source_url: chapter.sourceUrl, source_text: chapter.sourceText, content_hash: chapter.contentHash, translation_status: "idle" }))),
+    body: JSON.stringify(chapters.map((chapter, index) => ({ book_id: job.book_id, external_id: chapter.externalId, chapter_number: chapter.number ?? (inferredStartNumber == null ? null : inferredStartNumber + index), title: chapter.title, source_url: chapter.sourceUrl, source_text: chapter.sourceText, content_hash: chapter.contentHash, translation_status: "idle" }))),
   });
   if (job.kind === "import" || job.kind === "backfill") await rest(env, `/rest/v1/books?id=eq.${job.book_id}`, { method: "PATCH", body: JSON.stringify({ title: chapters[0].novelTitle, updated_at: new Date().toISOString() }) });
   // Crawling is deliberately isolated from AI. It only stores source_text; a
