@@ -299,6 +299,13 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
   const chapters: Chapter[] = [];
   let next: string | null = startUrl;
   while (next && chapters.length < job.max_chapters) {
+    // Piaotia's final chapter links back to its directory index rather than
+    // omitting the next link. That is a successful source frontier, not a
+    // malformed chapter and must not roll back the valid pages before it.
+    if (isPiaotiaDirectoryUrl(next)) {
+      next = null;
+      break;
+    }
     const chapter = await crawlChapter(env, next);
     chapters.push(chapter);
     next = chapter.nextUrl;
@@ -646,6 +653,14 @@ async function crawlChapter(env: Env, sourceUrl: string): Promise<Chapter> {
   const payload = await response.json().catch(() => null) as Omit<Chapter, "contentHash"> | { error?: string } | null;
   if (!response.ok || !payload || !("sourceText" in payload) || !payload.sourceText || !payload.externalId) throw new Error((payload && "error" in payload && payload.error) || "Nguồn không thể truy cập.");
   return { ...payload, contentHash: await sha256(payload.sourceText) };
+}
+function isPiaotiaDirectoryUrl(value: string) {
+  try {
+    const url = new URL(value);
+    return (url.hostname === "www.piaotia.com" || url.hostname === "piaotia.com") && /\/index\.html$/i.test(url.pathname);
+  } catch {
+    return false;
+  }
 }
 async function sha256(value: string) { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)))].map((byte) => byte.toString(16).padStart(2, "0")).join(""); }
 function constantTimeEqual(left: string, right: string) { const a = new TextEncoder().encode(left); const b = new TextEncoder().encode(right); if (!a.length || !b.length) return false; let diff = a.length ^ b.length; for (let i = 0; i < Math.max(a.length, b.length); i += 1) diff |= (a[i % a.length] ?? 0) ^ (b[i % b.length] ?? 0); return diff === 0; }
