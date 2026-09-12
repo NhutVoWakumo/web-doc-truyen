@@ -300,7 +300,11 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
   // stream can make Cloudflare terminate the first event and lose its live
   // ownership. The reader/relay immediately starts the next checkpoint.
   for (let count = 0; count < Math.min(1, limits.maxTranslationsPerCron, maxTranslations); count += 1) {
-    const [job] = await rpc<TranslationJob[]>(env, "claim_translation_job");
+    // Do not call the legacy SQL claimant here. Older Supabase installations
+    // hard-coded a three-minute stale cutoff inside that RPC and could mark a
+    // healthy, slow SSE stream failed mid-checkpoint. This claimant uses the
+    // Worker’s 12-minute heartbeat policy instead.
+    const job = await claimTranslationJob(env);
     if (!job) break;
     let continuation = false;
     try {
@@ -315,6 +319,48 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
     }
     if (continuation) await wakeNextTranslationChunk(env);
   }
+}
+
+type TranslationJobWithOwner = TranslationJob & { chapters: { books: { owner_id: string } | Array<{ owner_id: string }> } | Array<{ books: { owner_id: string } | Array<{ owner_id: string }> }> };
+
+function firstRelation<T>(value: T | T[] | null | undefined): T | null {
+  return Array.isArray(value) ? value[0] ?? null : value ?? null;
+}
+
+async function claimTranslationJob(env: Env): Promise<TranslationJob | null> {
+  const candidates = await rest<TranslationJobWithOwner[]>(env, "/rest/v1/translation_jobs?status=eq.queued&next_run_at=lte.now()&select=id,chapter_id,chapters!inner(books!inner(owner_id))&order=priority.desc,created_at&limit=8");
+  for (const candidate of candidates) {
+    const chapter = firstRelation(candidate.chapters);
+    const book = firstRelation(chapter?.books);
+    const ownerId = book?.owner_id;
+    if (!ownerId || !await acquireTranslationLease(env, ownerId)) continue;
+    let claimed: TranslationJob | null = null;
+    try {
+      const cutoff = new Date(Date.now() - 12 * 60_000).toISOString();
+      const active = await rest<TranslationJobWithOwner[]>(env, `/rest/v1/translation_jobs?status=eq.running&locked_at=gte.${encodeURIComponent(cutoff)}&select=id,chapter_id,chapters!inner(books!inner(owner_id))&limit=20`);
+      const hasActiveOwner = active.some((job) => firstRelation(firstRelation(job.chapters)?.books)?.owner_id === ownerId);
+      if (hasActiveOwner) continue;
+      const rows = await rest<TranslationJob[]>(env, `/rest/v1/translation_jobs?id=eq.${candidate.id}&status=eq.queued`, { method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify({ status: "running", locked_at: new Date().toISOString(), attempts: candidate.attempts + 1 }) });
+      claimed = rows[0] ?? null;
+      return claimed;
+    } finally {
+      if (!claimed) await releaseTranslationLease(env, ownerId);
+    }
+  }
+  return null;
+}
+
+async function acquireTranslationLease(env: Env, ownerId: string) {
+  const now = new Date();
+  const lockedUntil = new Date(now.getTime() + 15 * 60_000).toISOString();
+  const expired = await rest<Array<{ owner_id: string }>>(env, `/rest/v1/translation_worker_leases?owner_id=eq.${ownerId}&locked_until=lt.${encodeURIComponent(now.toISOString())}`, { method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify({ locked_until: lockedUntil, updated_at: now.toISOString() }) });
+  if (expired.length) return true;
+  const inserted = await rest<Array<{ owner_id: string }>>(env, "/rest/v1/translation_worker_leases", { method: "POST", headers: { Prefer: "resolution=ignore-duplicates,return=representation" }, body: JSON.stringify({ owner_id: ownerId, locked_until: lockedUntil, updated_at: now.toISOString() }) });
+  return inserted.length > 0;
+}
+
+async function releaseTranslationLease(env: Env, ownerId: string) {
+  await rest(env, `/rest/v1/translation_worker_leases?owner_id=eq.${ownerId}`, { method: "PATCH", body: JSON.stringify({ locked_until: new Date().toISOString(), updated_at: new Date().toISOString() }) }).catch(() => undefined);
 }
 
 async function recoverStaleTranslations(env: Env) {
@@ -482,7 +528,10 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // SSE streaming, just in durable sub-chapter slices.
   const ai = await openTranslationStream(providers, { temperature: 0.2, max_completion_tokens: 560, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
   const streamed = await readOpenAIStream(ai, async (partial) => {
-    const draft = cursor === 0 ? parseStreamingTranslation(partial).content : partial.trim();
+    // Continuation checkpoints use the same MEMORY header as the first one.
+    // Parse every partial before publishing it, otherwise that internal header
+    // can flash in the reader and be mistaken for unfinished prose.
+    const draft = parseStreamingTranslation(partial).content;
     if (!draft) return;
     const estimated = Math.min(95, Math.max(2, Math.round(((cursor + sourceChunk.length * 0.85) / sourceText.length) * 100)));
     await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_chunk_draft: draft, translation_progress: estimated }) });
@@ -505,12 +554,14 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   const parsed = cursor === 0 ? checkpoint : { title: chapter.translation_title ?? "", content: checkpoint.content || raw.trim(), memories: checkpoint.memories };
   if (!parsed.content) throw new Error("AI trả thiếu nội dung bản dịch.");
   const hasResidualHanzi = hasHanzi(parsed.title) || hasHanzi(parsed.content);
-  if (hasResidualHanzi && !isRepair && (chapter.translation_repair_attempts ?? 0) < 1) {
-    // Save the first streamed answer privately, then repair only that short
-    // answer once. It is never shown to the reader and never repeats source.
-    await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_raw_draft: raw, translation_repair_attempts: 1, translation_chunk_draft: null, translation_error: null }) });
+  if (hasResidualHanzi && (chapter.translation_repair_attempts ?? 0) < 2) {
+    // A provider can leave one Han character even after a repair. Preserve the
+    // normal no-Hanzi guarantee with at most two bounded repairs of this one
+    // checkpoint; never restart the chapter or create an unbounded paid loop.
+    const repairAttempts = (chapter.translation_repair_attempts ?? 0) + 1;
+    await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_raw_draft: raw, translation_repair_attempts: repairAttempts, translation_chunk_draft: null, translation_error: null }) });
     await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, error_message: null }) });
-    console.info("Translation checkpoint queued for Hanzi repair", { jobId: job.id, chapterId: chapter.id, cursor });
+    console.info("Translation checkpoint queued for Hanzi repair", { jobId: job.id, chapterId: chapter.id, cursor, repairAttempts });
     return true;
   }
   if (cursor === 0) validateTitle(parsed.title);
