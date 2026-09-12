@@ -336,7 +336,10 @@ function firstRelation<T>(value: T | T[] | null | undefined): T | null {
 }
 
 async function claimTranslationJob(env: Env): Promise<TranslationJob | null> {
-  const candidates = await rest<TranslationJobWithOwner[]>(env, "/rest/v1/translation_jobs?status=eq.queued&next_run_at=lte.now()&select=id,chapter_id,chapters!inner(books!inner(owner_id))&order=priority.desc,created_at&limit=8");
+  // `attempts` is incremented by the conditional claim below. Omitting it
+  // serializes `undefined + 1` as null, which violates the DB constraint and
+  // leaves an otherwise eligible checkpoint stuck in queued forever.
+  const candidates = await rest<TranslationJobWithOwner[]>(env, "/rest/v1/translation_jobs?status=eq.queued&next_run_at=lte.now()&select=id,chapter_id,attempts,chapters!inner(books!inner(owner_id))&order=priority.desc,created_at&limit=8");
   for (const candidate of candidates) {
     const chapter = firstRelation(candidate.chapters);
     const book = firstRelation(chapter?.books);
