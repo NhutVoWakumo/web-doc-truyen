@@ -70,6 +70,11 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
   const restoredChapterRef = useRef<string | null>(null);
   const scrollSaveTimer = useRef<number | null>(null);
   const pipWindowRef = useRef<Window | null>(null);
+  const tapScrollStartTimer = useRef<number | null>(null);
+  const tapScrollFrame = useRef<number | null>(null);
+  const tapScrollLastFrame = useRef<number | null>(null);
+  const tapScrollTriggered = useRef(false);
+  const tapScrollStartPoint = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     pathnameRef.current = pathname;
@@ -98,6 +103,33 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     const pipWindow = pipWindowRef.current;
     if (pipWindow && !pipWindow.closed) pipWindow.close();
   }, []);
+
+  const stopTapAutoScroll = useCallback(() => {
+    if (tapScrollStartTimer.current) window.clearTimeout(tapScrollStartTimer.current);
+    if (tapScrollFrame.current) window.cancelAnimationFrame(tapScrollFrame.current);
+    tapScrollStartTimer.current = null;
+    tapScrollFrame.current = null;
+    tapScrollLastFrame.current = null;
+    tapScrollStartPoint.current = null;
+  }, []);
+
+  useEffect(() => () => stopTapAutoScroll(), [stopTapAutoScroll]);
+
+  const isInteractiveReaderTarget = useCallback((target: EventTarget | null) => target instanceof Element && Boolean(target.closest("a, button, input, select, textarea, [contenteditable='true']")), []);
+  const scrollReaderByPage = useCallback((direction: 1 | -1) => {
+    window.scrollBy({ top: Math.round(window.innerHeight * 0.74) * direction, behavior: "smooth" });
+  }, []);
+
+  useEffect(() => {
+    if (!preferences.tapToScroll) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.key !== " " || event.metaKey || event.ctrlKey || event.altKey || isInteractiveReaderTarget(event.target)) return;
+      event.preventDefault();
+      scrollReaderByPage(event.shiftKey ? -1 : 1);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isInteractiveReaderTarget, preferences.tapToScroll, scrollReaderByPage]);
 
   useEffect(() => {
     chapterIdRef.current = chapterId;
@@ -472,6 +504,37 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     window.scrollTo({ top: 0, behavior: "auto" });
   }
 
+  function onReaderContentClick(event: React.MouseEvent<HTMLElement>) {
+    if (!preferences.tapToScroll || !window.matchMedia("(pointer: fine)").matches || isInteractiveReaderTarget(event.target)) return;
+    if (tapScrollTriggered.current) {
+      tapScrollTriggered.current = false;
+      return;
+    }
+    if (window.getSelection()?.toString()) return;
+    scrollReaderByPage(1);
+  }
+
+  function onReaderContentPointerDown(event: React.PointerEvent<HTMLElement>) {
+    if (!preferences.tapToScroll || !window.matchMedia("(pointer: fine)").matches || event.button !== 0 || isInteractiveReaderTarget(event.target)) return;
+    stopTapAutoScroll();
+    tapScrollStartPoint.current = { x: event.clientX, y: event.clientY };
+    tapScrollStartTimer.current = window.setTimeout(() => {
+      tapScrollTriggered.current = true;
+      const tick = (time: number) => {
+        const previous = tapScrollLastFrame.current ?? time;
+        tapScrollLastFrame.current = time;
+        window.scrollBy({ top: Math.min(7, Math.max(1, (time - previous) * 0.045)), behavior: "auto" });
+        tapScrollFrame.current = window.requestAnimationFrame(tick);
+      };
+      tapScrollFrame.current = window.requestAnimationFrame(tick);
+    }, 420);
+  }
+
+  function onReaderContentPointerMove(event: React.PointerEvent<HTMLElement>) {
+    const start = tapScrollStartPoint.current;
+    if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8) stopTapAutoScroll();
+  }
+
   function preserveReaderPosition() {
     if (!session || !current) return;
     rememberChapterScrollPosition(session.user.id, current.id, window.scrollY);
@@ -616,6 +679,12 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
                   lineHeight: 2,
                   textWrap: "pretty",
                 }}
+                onClick={onReaderContentClick}
+                onPointerDown={onReaderContentPointerDown}
+                onPointerMove={onReaderContentPointerMove}
+                onPointerUp={stopTapAutoScroll}
+                onPointerCancel={stopTapAutoScroll}
+                onPointerLeave={stopTapAutoScroll}
               >
                 {renderedDetail?.translated_text ?? joinDraft(renderedDetail?.translation_draft, renderedDetail?.translation_chunk_draft) ?? renderedDetail?.source_text ?? "Chương này chưa có nội dung."}
               </article>}
