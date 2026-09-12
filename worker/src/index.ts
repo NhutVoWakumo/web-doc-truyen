@@ -29,6 +29,10 @@ const TRANSLATION_STALE_AFTER_MS = 2 * 60_000;
 // consumer; a slow one yields immediately so it never becomes a long worker.
 const FAST_CHECKPOINT_WINDOW_MS = 22_000;
 const MAX_CHECKPOINTS_PER_QUEUE_RUN = 2;
+// Initial attempt plus two bounded recoveries. This absorbs ordinary provider
+// and network blips, while guaranteeing a pathological checkpoint cannot
+// retry indefinitely or drain the daily budget.
+const MAX_TRANSIENT_TRANSLATION_ATTEMPTS = 3;
 // Checkpointing and heartbeats must never outlive the Worker invocation. If
 // PostgREST stalls, fail this slice, release the lease, and resume from the
 // durable cursor instead of holding a chapter in “Đang dịch” indefinitely.
@@ -327,10 +331,7 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
     if (!job) break;
     let continuation = false;
     try {
-      continuation = await processTranslationJob(env, job, translationsByOwner).catch(async (error) => {
-        await handleFailure(env, "translation_jobs", job.id, job.attempts, error);
-        return false;
-      });
+      continuation = await processTranslationJob(env, job, translationsByOwner).catch((error) => handleFailure(env, "translation_jobs", job.id, job.attempts, error));
     } finally {
       // Released after every durable checkpoint. A killed invocation simply
       // lets SQL expire this short lease instead of multiplying streams.
@@ -398,8 +399,9 @@ async function recoverStaleTranslations(env: Env) {
   const message = "Lượt dịch bị ngắt giữa chừng; không tự thử lại để tránh tốn token. Hãy bấm ‘Thử dịch lại’ khi sẵn sàng.";
   let requeued = false;
   await Promise.all(stale.map(async (job) => {
-    if (job.attempts < 2) {
-      const retryMessage = "Worker mất heartbeat; sẽ tự khôi phục một lần từ checkpoint đã lưu.";
+    if (job.attempts < MAX_TRANSIENT_TRANSLATION_ATTEMPTS) {
+      const retryNumber = job.attempts;
+      const retryMessage = `Worker mất heartbeat; sẽ tự khôi phục lần ${retryNumber}/${MAX_TRANSIENT_TRANSLATION_ATTEMPTS - 1} từ checkpoint đã lưu.`;
       await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date().toISOString(), locked_at: null, error_message: retryMessage }) });
       await setTranslationChapterStatus(env, job.id, "queued", retryMessage);
       requeued = true;
@@ -967,25 +969,27 @@ async function hasReadyTranslationJob(env: Env) {
   const rows = await rest<Array<{ id: string }>>(env, "/rest/v1/translation_jobs?status=eq.queued&next_run_at=lte.now()&select=id&limit=1");
   return rows.length > 0;
 }
-async function retry(env: Env, table: string, id: string, attempts: number, error: unknown) {
+async function retry(env: Env, table: string, id: string, attempts: number, error: unknown): Promise<boolean> {
   const message = error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi.";
-  // Give transient provider/network failures one bounded recovery chance.
-  // A checkpoint is at most ~500 source characters, so the worst case is one
-  // duplicate request — never an unbounded paid loop. Validation, quota and
-  // malformed-output failures remain terminal and require explicit recovery.
+  // Retry only known transient transport failures. A checkpoint is at most
+  // ~500 source characters, so the worst case is two duplicate requests —
+  // never an unbounded paid loop. Validation, quota and malformed output stay
+  // terminal and require explicit recovery.
   const retryableTranslationFailure = table === "translation_jobs"
-    && attempts < 2
+    && attempts < MAX_TRANSIENT_TRANSLATION_ATTEMPTS
     && /AI stream|AI provider HTTP (?:408|409|429|5\d\d)|network|fetch|timeout|aborted/i.test(message);
   if (retryableTranslationFailure) {
-    const retryMessage = "Provider tạm gián đoạn; Worker sẽ tự thử lại một lần từ checkpoint đã lưu.";
-    await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date(Date.now() + 45_000).toISOString(), locked_at: null, error_message: retryMessage }) });
+    const retryNumber = attempts;
+    const retryMessage = `Provider tạm gián đoạn; Worker sẽ tự thử lại lần ${retryNumber}/${MAX_TRANSIENT_TRANSLATION_ATTEMPTS - 1} từ checkpoint đã lưu.`;
+    await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date().toISOString(), locked_at: null, error_message: retryMessage }) });
     await setTranslationChapterStatus(env, id, "queued", retryMessage);
-    return;
+    return true;
   }
   await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: message }) });
   if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", message);
+  return false;
 }
-async function handleFailure(env: Env, table: string, id: string, attempts: number, error: unknown) { if (error instanceof NonRetriableError) { await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: error.message.slice(0, 500) }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", error.message); return; } return retry(env, table, id, attempts, error); }
+async function handleFailure(env: Env, table: string, id: string, attempts: number, error: unknown): Promise<boolean> { if (error instanceof NonRetriableError) { await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: error.message.slice(0, 500) }) }); if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", error.message); return false; } return retry(env, table, id, attempts, error); }
 function nextVietnamBudgetReset() {
   // Vietnam has no DST. Build the next 00:05 Asia/Ho_Chi_Minh instant rather
   // than using Date#setUTCHours(), which previously resumed at 07:05 local.
