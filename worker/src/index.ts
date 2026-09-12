@@ -375,7 +375,13 @@ async function claimTranslationJob(env: Env): Promise<TranslationJob | null> {
 
 async function acquireTranslationLease(env: Env, ownerId: string) {
   const now = new Date();
-  const lockedUntil = new Date(now.getTime() + 15 * 60_000).toISOString();
+  // This is only a claim mutex, not the translation heartbeat. A Worker can
+  // die between acquiring the owner lease and marking a job as `running`; a
+  // long lease then leaves every eligible queued job for that owner invisible
+  // even though no upstream request exists. A short expiry is safe because a
+  // genuinely running job is independently guarded by its refreshed
+  // `locked_at` heartbeat below.
+  const lockedUntil = new Date(now.getTime() + 75_000).toISOString();
   const expired = await rest<Array<{ owner_id: string }>>(env, `/rest/v1/translation_worker_leases?owner_id=eq.${ownerId}&locked_until=lt.${encodeURIComponent(now.toISOString())}`, { method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify({ locked_until: lockedUntil, updated_at: now.toISOString() }) });
   if (expired.length) return true;
   const inserted = await rest<Array<{ owner_id: string }>>(env, "/rest/v1/translation_worker_leases", { method: "POST", headers: { Prefer: "resolution=ignore-duplicates,return=representation" }, body: JSON.stringify({ owner_id: ownerId, locked_until: lockedUntil, updated_at: now.toISOString() }) });
