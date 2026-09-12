@@ -598,7 +598,18 @@ async function rememberTranslationMemory(env: Env, bookId: string, chapterId: st
 }
 
 async function loadProviderConfigs(env: Env, ownerId: string, legacyModel: string | null) {
-  const rows = await rest<VaultRow[]>(env, `/rest/v1/ai_provider_vaults?owner_id=eq.${ownerId}&enabled=eq.true&select=id,owner_id,priority,base_url,model,api_key_ciphertext,api_key_iv,enabled&order=priority.asc`);
+  let rows: VaultRow[] = [];
+  try {
+    rows = await rest<VaultRow[]>(env, `/rest/v1/ai_provider_vaults?owner_id=eq.${ownerId}&enabled=eq.true&select=id,owner_id,priority,base_url,model,api_key_ciphertext,api_key_iv,enabled&order=priority.asc`);
+  } catch (error) {
+    // A code deploy may arrive before the independently applied Supabase
+    // migration. Treat only that known schema-cache miss as "no vault yet" so
+    // the proven legacy provider continues to serve the reader. Other DB
+    // failures still surface instead of silently hiding an outage.
+    const message = error instanceof Error ? error.message : "";
+    if (!/PGRST205|ai_provider_vaults/.test(message)) throw error;
+    console.warn("Provider vault migration is not available; using legacy provider.");
+  }
   if (rows.length) return Promise.all(rows.map(async (row) => ({ baseUrl: row.base_url, model: row.model, apiKey: await decryptVaultSecret(env, row.api_key_ciphertext, row.api_key_iv) })));
   if (!legacyModel || !env.AI_BASE_URL || !env.AI_API_KEY) throw new NonRetriableError("Chưa cấu hình provider và model dịch.");
   return [{ baseUrl: env.AI_BASE_URL, apiKey: env.AI_API_KEY, model: legacyModel }];
