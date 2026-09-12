@@ -10,7 +10,8 @@ import { getSupabaseBrowserClient } from "@/lib/supabase-browser";
 import type { DeferredInstallPrompt } from "@/components/pwa-registration";
 
 type AIBudget = { requestsUsed: number; requestsLimit: number; sourceCharsUsed: number; sourceCharsLimit: number; promptTokens: number; completionTokens: number; totalTokens: number; tokenUsageRequestCount: number; remainingSourceChars: number; reached: boolean };
-type SettingsResponse = { configured: boolean; model: string | null; translationsPerCron: number; budget: AIBudget; error?: string };
+type TranslationMode = "window" | "continuous";
+type SettingsResponse = { configured: boolean; model: string | null; translationsPerCron: number; translationMode: TranslationMode; prefetchChapters: number; budget: AIBudget; error?: string };
 type VaultProvider = { id: string; priority: number; baseUrl: string; model: string; enabled: boolean };
 
 export function AISettingsPanel() {
@@ -23,6 +24,8 @@ export function AISettingsPanel() {
   const [dailyRequestLimit, setDailyRequestLimit] = useState(12);
   const [dailyInputCharLimit, setDailyInputCharLimit] = useState(120_000);
   const [translationsPerCron, setTranslationsPerCron] = useState(1);
+  const [translationMode, setTranslationMode] = useState<TranslationMode>("window");
+  const [prefetchChapters, setPrefetchChapters] = useState(2);
   const [loading, setLoading] = useState(false);
   const [providerUrl, setProviderUrl] = useState("");
   const [providerKey, setProviderKey] = useState("");
@@ -90,6 +93,8 @@ export function AISettingsPanel() {
       setDailyRequestLimit(config.budget.requestsLimit);
       setDailyInputCharLimit(config.budget.sourceCharsLimit);
       setTranslationsPerCron(config.translationsPerCron);
+      setTranslationMode(config.translationMode);
+      setPrefetchChapters(config.prefetchChapters);
       if (!config.configured) return;
       const modelsResponse = await fetch("/api/settings/ai/models", { headers });
       const payload = await modelsResponse.json() as { models?: string[]; error?: string };
@@ -116,12 +121,12 @@ export function AISettingsPanel() {
       const response = await fetch("/api/settings/ai", {
         method: "PUT",
         headers: { "content-type": "application/json", authorization: `Bearer ${session.access_token}` },
-        body: JSON.stringify({ model, dailyRequestLimit, dailyInputCharLimit, translationsPerCron }),
+        body: JSON.stringify({ model, dailyRequestLimit, dailyInputCharLimit, translationsPerCron, translationMode, prefetchChapters }),
       });
       const payload = await response.json() as { error?: string };
       if (!response.ok) throw new Error(payload.error ?? "Không thể lưu model.");
       await loadAISettings(session.access_token);
-      setNotice("Đã lưu model và ngân sách AI. Các chương mới sẽ dùng giới hạn này.");
+      setNotice("Đã lưu cài đặt dịch. Các chương mới sẽ dùng chế độ này.");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Đã xảy ra lỗi.");
     } finally {
@@ -242,7 +247,7 @@ export function AISettingsPanel() {
 
         <section className="mt-6 rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-6 md:p-8">
           <div className="flex items-start gap-3"><span className="grid size-10 shrink-0 place-items-center rounded-xl bg-[var(--jade-soft)] text-[var(--jade)]"><Sparkle size={20} weight="fill" /></span><div><h2 className="font-semibold">Ngân sách & nhịp dịch</h2><p className="mt-1 text-sm leading-6 text-[var(--muted)]">Giới hạn này áp dụng cho mọi provider của bạn. Provider và model được chọn ở vault bên dưới.</p></div></div>
-          {settings && <AIBudgetPanel budget={settings.budget} dailyRequestLimit={dailyRequestLimit} dailyInputCharLimit={dailyInputCharLimit} translationsPerCron={translationsPerCron} setDailyRequestLimit={setDailyRequestLimit} setDailyInputCharLimit={setDailyInputCharLimit} setTranslationsPerCron={setTranslationsPerCron} disabled={loading} />}
+          {settings && <AIBudgetPanel budget={settings.budget} dailyRequestLimit={dailyRequestLimit} dailyInputCharLimit={dailyInputCharLimit} translationsPerCron={translationsPerCron} translationMode={translationMode} prefetchChapters={prefetchChapters} setDailyRequestLimit={setDailyRequestLimit} setDailyInputCharLimit={setDailyInputCharLimit} setTranslationsPerCron={setTranslationsPerCron} setTranslationMode={setTranslationMode} setPrefetchChapters={setPrefetchChapters} disabled={loading} />}
           {settings?.configured && <><label className="mt-8 block text-sm font-medium">Model mặc định cũ <span className="font-normal text-[var(--muted)]">(không bắt buộc)</span></label><select value={model} onChange={(event) => setModel(event.target.value)} disabled={loading} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-4 py-3 outline-none focus:border-[var(--jade)] focus:ring-2 focus:ring-[var(--jade-soft)]"><option value="">Chỉ dùng Provider vault</option>{models.map((item) => <option value={item} key={item}>{item}</option>)}</select><p className="mt-2 text-xs leading-5 text-[var(--muted)]">Chỉ giữ lại để tương thích cấu hình cũ. Khi vault có Provider chính, Worker luôn ưu tiên vault.</p></>}
           <button type="button" onClick={saveAISettings} disabled={loading} className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white active:scale-[.98] disabled:opacity-50">{loading && <CircleNotch className="animate-spin" size={16} />} Lưu ngân sách dịch</button>
           {notice && <p className="mt-6 flex items-start gap-2 rounded-xl bg-[var(--jade-soft)] px-4 py-3 text-sm leading-6 text-[var(--jade)]">{notice.includes("lỗi") ? <WarningCircle size={19} className="mt-0.5 shrink-0" /> : <CheckCircle size={19} className="mt-0.5 shrink-0" weight="fill" />}{notice}</p>}
@@ -263,7 +268,7 @@ export function AISettingsPanel() {
   );
 }
 
-function AIBudgetPanel({ budget, dailyRequestLimit, dailyInputCharLimit, translationsPerCron, setDailyRequestLimit, setDailyInputCharLimit, setTranslationsPerCron, disabled }: { budget: AIBudget; dailyRequestLimit: number; dailyInputCharLimit: number; translationsPerCron: number; setDailyRequestLimit: (value: number) => void; setDailyInputCharLimit: (value: number) => void; setTranslationsPerCron: (value: number) => void; disabled: boolean }) {
+function AIBudgetPanel({ budget, dailyRequestLimit, dailyInputCharLimit, translationsPerCron, translationMode, prefetchChapters, setDailyRequestLimit, setDailyInputCharLimit, setTranslationsPerCron, setTranslationMode, setPrefetchChapters, disabled }: { budget: AIBudget; dailyRequestLimit: number; dailyInputCharLimit: number; translationsPerCron: number; translationMode: TranslationMode; prefetchChapters: number; setDailyRequestLimit: (value: number) => void; setDailyInputCharLimit: (value: number) => void; setTranslationsPerCron: (value: number) => void; setTranslationMode: (value: TranslationMode) => void; setPrefetchChapters: (value: number) => void; disabled: boolean }) {
   const usagePercent = Math.min(100, Math.max((budget.sourceCharsUsed / Math.max(budget.sourceCharsLimit, 1)) * 100, (budget.requestsUsed / Math.max(budget.requestsLimit, 1)) * 100));
   const nearLimit = usagePercent >= 80;
   const number = (value: number) => value.toLocaleString("vi-VN");
@@ -272,6 +277,7 @@ function AIBudgetPanel({ budget, dailyRequestLimit, dailyInputCharLimit, transla
     <div className="mt-3 h-2 overflow-hidden rounded-full bg-[var(--line)]"><div className={`h-full rounded-full transition-[width] duration-500 ${budget.reached ? "bg-amber-500" : nearLimit ? "bg-amber-400" : "bg-[var(--jade)]"}`} style={{ width: `${usagePercent}%` }} /></div>
     <div className="mt-4 grid gap-2 text-sm sm:grid-cols-2"><p><span className="text-[var(--muted)]">Lượt gọi AI (checkpoint)</span><br /><strong>{number(budget.requestsUsed)} / {number(budget.requestsLimit)}</strong></p><p><span className="text-[var(--muted)]">Ký tự nguồn ước tính</span><br /><strong>{number(budget.sourceCharsUsed)} / {number(budget.sourceCharsLimit)}</strong></p><p><span className="text-[var(--muted)]">Token đầu vào thực tế</span><br /><strong>{number(budget.promptTokens)}</strong></p><p><span className="text-[var(--muted)]">Token đầu ra thực tế</span><br /><strong>{number(budget.completionTokens)}</strong></p><p className="sm:col-span-2"><span className="text-[var(--muted)]">Tổng token thực tế</span><br /><strong>{number(budget.totalTokens)}</strong>{budget.tokenUsageRequestCount > 0 ? <small className="ml-2 font-normal text-[var(--muted)]">từ {number(budget.tokenUsageRequestCount)} checkpoint được provider báo usage</small> : <small className="ml-2 font-normal text-[var(--muted)]">Provider chưa trả usage qua stream</small>}</p></div>
     {budget.reached && <p className="mt-4 flex gap-2 text-xs leading-5 text-amber-600 dark:text-amber-400"><WarningCircle size={16} className="mt-0.5 shrink-0" /> Hàng dịch được giữ nguyên. Lưu Settings sau khi tăng giới hạn sẽ đánh thức lại ngay, không cần chờ đến ngày mai.</p>}
+    <fieldset className="mt-5"><legend className="text-sm font-semibold">Cách dịch trước</legend><div className="mt-3 grid gap-3"><div className={`rounded-xl border p-3 transition ${translationMode === "window" ? "border-[var(--jade)] bg-[var(--jade-soft)]" : "border-[var(--line)]"}`}><label className="flex items-center gap-2 text-sm font-medium"><input type="radio" name="translation-mode" checked={translationMode === "window"} disabled={disabled} onChange={() => setTranslationMode("window")} /> Dịch trước N chương</label><span className="mt-1 block text-xs leading-5 text-[var(--muted)]">Khi đọc chương hiện tại, chỉ giữ tối đa N chương kế tiếp trong hàng dịch.</span>{translationMode === "window" && <label className="mt-3 block text-sm font-medium">Số chương dịch trước<input aria-label="Số chương dịch trước" type="number" min="1" max="5" step="1" value={prefetchChapters} disabled={disabled} onChange={(event) => setPrefetchChapters(Number(event.target.value))} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2.5 font-normal outline-none focus:border-[var(--jade)]" /></label>}</div><div className={`rounded-xl border p-3 transition ${translationMode === "continuous" ? "border-[var(--jade)] bg-[var(--jade-soft)]" : "border-[var(--line)]"}`}><label className="flex items-center gap-2 text-sm font-medium"><input type="radio" name="translation-mode" checked={translationMode === "continuous"} disabled={disabled} onChange={() => setTranslationMode("continuous")} /> Dịch liên tục</label><span className="mt-1 block text-xs leading-5 text-[var(--muted)]">Sau khi bắt đầu, Worker dịch tuần tự đến khi hết chương, chạm ngân sách ngày, hoặc gặp chương lỗi cần bạn thử lại.</span></div></div></fieldset>
     <div className="mt-5 grid gap-4 sm:grid-cols-2"><label className="text-sm font-medium">Lượt gọi AI/ngày<input aria-label="Lượt gọi AI mỗi ngày" type="number" min="1" max="500" step="1" value={dailyRequestLimit} disabled={disabled} onChange={(event) => setDailyRequestLimit(Number(event.target.value))} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-3 py-2.5 font-normal outline-none focus:border-[var(--jade)]" /></label><label className="text-sm font-medium">Ngân sách ký tự/ngày<input aria-label="Ngân sách ký tự mỗi ngày" type="number" min="1000" max="5000000" step="1000" value={dailyInputCharLimit} disabled={disabled} onChange={(event) => setDailyInputCharLimit(Number(event.target.value))} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-3 py-2.5 font-normal outline-none focus:border-[var(--jade)]" /></label></div>
     <label className="mt-4 block text-sm font-medium">Cường độ dịch mỗi 5 phút<input aria-label="Cường độ Worker mỗi 5 phút" type="number" min="1" max="5" step="1" value={translationsPerCron} disabled={disabled} onChange={(event) => setTranslationsPerCron(Number(event.target.value))} className="mt-2 w-full rounded-xl border border-[var(--line)] bg-transparent px-3 py-2.5 font-normal outline-none focus:border-[var(--jade)]" /></label>
     <p className="mt-3 text-xs leading-5 text-[var(--muted)]">Nhập mức 1–5. Các stream vẫn được chạy tuần tự, không đồng thời, để tránh Worker bị treo; relay tiếp tục checkpoint kế tiếp ngay khi phần trước đã lưu an toàn.</p>

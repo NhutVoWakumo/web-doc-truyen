@@ -612,9 +612,33 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ title: parsed.title, translated_text: completed, translation_draft: null, translation_chunk_draft: null, translation_raw_draft: null, translation_repair_attempts: 0, translation_cursor: 0, translation_title: null, translation_progress: 100, translation_error: null, translation_status: "ready" }) });
   await done(env, "translation_jobs", job.id);
   console.info("Translation chapter completed", { jobId: job.id, chapterId: chapter.id });
-  // The reader queues only N..N+2. Start the next queued chapter promptly,
-  // but in a fresh Worker event and never inside this completed stream.
-  return hasReadyTranslationJob(env);
+  // Window mode only runs the bounded reader queue. Continuous mode appends
+  // exactly one successor after a chapter is durable; it never bulk-creates
+  // a whole-book queue and stops naturally at budget or a failed chapter.
+  const seededContinuousSuccessor = await seedContinuousSuccessor(env, book.owner_id, chapter.book_id, chapter.chapter_number);
+  return seededContinuousSuccessor || hasReadyTranslationJob(env);
+}
+
+async function seedContinuousSuccessor(env: Env, ownerId: string, bookId: string, completedChapterNumber: number | null) {
+  if (completedChapterNumber == null) return false;
+  let settings: Array<{ translation_mode: string | null }>;
+  try {
+    settings = await rest<Array<{ translation_mode: string | null }>>(env, `/rest/v1/app_settings?select=translation_mode&owner_id=eq.${encodeURIComponent(ownerId)}&limit=1`);
+  } catch (error) {
+    // The feature migration can land independently of the Worker. Until then
+    // preserve the older bounded reader behaviour rather than failing a job.
+    console.warn("Continuous translation settings unavailable", error instanceof Error ? error.message : "unknown error");
+    return false;
+  }
+  if (settings[0]?.translation_mode !== "continuous") return false;
+  const [next] = await rest<Array<{ id: string; translation_status: string; translated_text: string | null }>>(env, `/rest/v1/chapters?book_id=eq.${bookId}&chapter_number=gt.${completedChapterNumber}&source_text=not.is.null&select=id,translation_status,translated_text&order=chapter_number&limit=1`);
+  if (!next || next.translated_text || next.translation_status === "failed") return false;
+  const existing = await rest<Array<{ status: string }>>(env, `/rest/v1/translation_jobs?chapter_id=eq.${next.id}&select=status&order=created_at.desc&limit=1`);
+  if (existing[0]?.status === "failed" || existing[0]?.status === "cancelled") return false;
+  if (existing[0]?.status === "queued" || existing[0]?.status === "running") return true;
+  await rest(env, "/rest/v1/translation_jobs", { method: "POST", body: JSON.stringify({ chapter_id: next.id, status: "queued", attempts: 0, next_run_at: new Date().toISOString(), priority: 1 }) });
+  await rest(env, `/rest/v1/chapters?id=eq.${next.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "queued", translation_error: null }) });
+  return true;
 }
 
 function nextSourceChunk(source: string, cursor: number) {

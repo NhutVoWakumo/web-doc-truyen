@@ -12,7 +12,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     const payload = await request.json().catch(() => ({})) as { windowChapterIds?: unknown; manualRetry?: unknown };
     const { data: chapter, error } = await user.database
       .from("chapters")
-      .select("id,source_text,translated_text,translation_status,book_id,books!inner(owner_id)")
+      .select("id,chapter_number,source_text,translated_text,translation_status,book_id,books!inner(owner_id)")
       .eq("id", id)
       .eq("books.owner_id", user.id)
       .single();
@@ -25,10 +25,41 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     if (!isWindowRequest && chapter.translation_status === "translating" && !isManualRetry) return NextResponse.json({ state: "translating", chapterIds: [chapter.id], message: "Chương này đang được dịch." });
 
     const database = serviceDatabase();
-    const requestedIds = Array.isArray(payload.windowChapterIds)
-      ? [...new Set(payload.windowChapterIds.filter((value): value is string => typeof value === "string"))].slice(0, 3)
+    const { data: translationSettings, error: settingsError } = await user.database
+      .from("app_settings")
+      .select("translation_mode,prefetch_chapters")
+      .eq("owner_id", user.id)
+      .maybeSingle();
+    // Keep the existing N+2 behaviour during the tiny window before the
+    // settings migration is applied; no translation job should fail merely
+    // because a new optional preference column is not present yet.
+    if (settingsError && !/translation_mode|prefetch_chapters|PGRST205/i.test(settingsError.message)) throw settingsError;
+    const translationMode = translationSettings?.translation_mode === "continuous" ? "continuous" : "window";
+    const prefetchChapters = Math.min(5, Math.max(1, translationSettings?.prefetch_chapters ?? 2));
+    const suppliedIds = Array.isArray(payload.windowChapterIds)
+      ? [...new Set(payload.windowChapterIds.filter((value): value is string => typeof value === "string"))].slice(0, 6)
+      : [chapter.id];
+    const requestedIds = translationMode === "window"
+      ? suppliedIds.slice(0, prefetchChapters + 1)
       : [chapter.id];
     if (!requestedIds.includes(chapter.id)) requestedIds.unshift(chapter.id);
+    if (translationMode === "continuous" && chapter.chapter_number != null) {
+      // Continuous mode only seeds the nearest untranslated chapter. The
+      // Worker appends one successor after each completed chapter, avoiding a
+      // book-wide job burst while still progressing without reader clicks.
+      const { data: nextUndone, error: nextUndoneError } = await user.database
+        .from("chapters")
+        .select("id")
+        .eq("book_id", chapter.book_id)
+        .gte("chapter_number", chapter.chapter_number)
+        .is("translated_text", null)
+        .neq("translation_status", "failed")
+        .order("chapter_number")
+        .limit(1)
+        .maybeSingle();
+      if (nextUndoneError) throw nextUndoneError;
+      if (nextUndone?.id && !requestedIds.includes(nextUndone.id)) requestedIds.push(nextUndone.id);
+    }
     const priorityByChapter = new Map(requestedIds.map((chapterId, index) => [chapterId, requestedIds.length - index]));
     const { data: windowChapters, error: windowError } = await user.database
       .from("chapters")
@@ -73,7 +104,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       const { error: chapterRecoverError } = await database.from("chapters").update({ translation_status: "queued", translation_error: null, translation_chunk_draft: null }).in("id", recoveredChapterIds).is("translated_text", null);
       if (chapterRecoverError) throw chapterRecoverError;
     }
-    const queuedOutsideWindow = (activeJobs ?? []).filter((job) => job.status === "queued" && !requestedIds.includes(job.chapter_id));
+    const queuedOutsideWindow = translationMode === "window" ? (activeJobs ?? []).filter((job) => job.status === "queued" && !requestedIds.includes(job.chapter_id)) : [];
     if (queuedOutsideWindow.length) {
       const cancelledIds = queuedOutsideWindow.map((job) => job.id);
       const obsoleteChapterIds = queuedOutsideWindow.map((job) => job.chapter_id);
@@ -125,14 +156,15 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       const { error: statusError } = await database.from("chapters").update({ translation_status: "translating" }).in("id", runningChapterIds).is("translated_text", null);
       if (statusError) throw statusError;
     }
-    // A direct reader request is more important than stale prefetch jobs, but
-    // still bounded to the N..N+2 window and the daily budget RPC.
+    // The reader is bounded by its selected N-window. Continuous mode seeds
+    // one chapter only; the Worker appends successors after completion.
     await Promise.all([...priorityByChapter.entries()].map(async ([chapterId, priority]) => {
       await database.from("translation_jobs").update({ priority }).eq("chapter_id", chapterId).eq("status", "queued");
     }));
     await triggerWorker();
     const chapterWasRecovered = recoveredChapterIds.has(chapter.id);
-    return NextResponse.json({ state: activeByChapter.get(chapter.id) === "running" ? "translating" : "queued", chapterIds: queuedChapterIds, message: chapterWasRecovered ? "Đã khôi phục checkpoint và đánh thức hàng dịch." : "Đã giữ cửa sổ dịch N đến N+2." });
+    const state = chapter.translated_text || chapter.translation_status === "ready" ? "ready" : activeByChapter.get(chapter.id) === "running" ? "translating" : "queued";
+    return NextResponse.json({ state, chapterIds: queuedChapterIds, message: chapterWasRecovered ? "Đã khôi phục checkpoint và đánh thức hàng dịch." : translationMode === "continuous" ? "Đã giữ luồng dịch liên tục." : `Đã giữ cửa sổ dịch trước ${prefetchChapters} chương.` });
 
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể dịch chương." }, { status: 400 });

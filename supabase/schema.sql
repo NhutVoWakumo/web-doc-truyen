@@ -201,6 +201,8 @@ create table if not exists public.app_settings (
   daily_request_limit integer not null default 12 check (daily_request_limit between 1 and 500),
   daily_input_char_limit integer not null default 120000 check (daily_input_char_limit between 1000 and 5000000),
   translations_per_cron integer not null default 1 check (translations_per_cron between 1 and 5),
+  translation_mode text not null default 'window' check (translation_mode in ('window', 'continuous')),
+  prefetch_chapters integer not null default 2 check (prefetch_chapters between 1 and 5),
   updated_at timestamptz not null default now()
 );
 
@@ -209,9 +211,19 @@ create table if not exists public.app_settings (
 alter table public.app_settings add column if not exists daily_request_limit integer not null default 12;
 alter table public.app_settings add column if not exists daily_input_char_limit integer not null default 120000;
 alter table public.app_settings add column if not exists translations_per_cron integer not null default 1;
+alter table public.app_settings add column if not exists translation_mode text not null default 'window';
+alter table public.app_settings add column if not exists prefetch_chapters integer not null default 2;
 alter table public.app_settings drop constraint if exists app_settings_translations_per_cron_check;
 do $$ begin
   alter table public.app_settings add constraint app_settings_daily_request_limit_check check (daily_request_limit between 1 and 500);
+exception when duplicate_object then null;
+end $$;
+do $$ begin
+  alter table public.app_settings add constraint app_settings_translation_mode_check check (translation_mode in ('window', 'continuous'));
+exception when duplicate_object then null;
+end $$;
+do $$ begin
+  alter table public.app_settings add constraint app_settings_prefetch_chapters_check check (prefetch_chapters between 1 and 5);
 exception when duplicate_object then null;
 end $$;
 do $$ begin

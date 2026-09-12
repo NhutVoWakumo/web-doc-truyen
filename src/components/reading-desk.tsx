@@ -465,7 +465,10 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     const key = `${book.id}:${current.id}`;
     if (autoKey.current === key || autoRunning.current) return;
     autoKey.current = key;
-    const windowChapters = chapters.slice(currentIndex, currentIndex + 3);
+    // Send enough local candidates for the server-selected prefetch window
+    // (up to N+5). The server remains authoritative and trims this according
+    // to the saved mode, so the browser cannot fan out translation jobs.
+    const windowChapters = chapters.slice(currentIndex, currentIndex + 6);
     if (!windowChapters.length) return;
 
     void (async () => {
@@ -475,9 +478,10 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
         // N+2 prefetch. The API retains the same bounded three-chapter window.
         // Failed chapters wait for an explicit user retry. Prefetch must never
         // silently turn a provider outage into repeated paid requests.
-        const pendingWindow = windowChapters.filter((chapter) => chapter.translation_status !== "ready" && chapter.translation_status !== "failed");
-        if (pendingWindow.length) await requestTranslation(pendingWindow[0], windowChapters.map((chapter) => chapter.id));
         const currentChapter = windowChapters[0];
+        // Ping even when the visible chapter is already translated: continuous
+        // mode uses it to seed the nearest untranslated successor.
+        if (currentChapter) await requestTranslation(currentChapter, windowChapters.map((chapter) => chapter.id));
         if (currentChapter) await loadChapterDetail(currentChapter, { force: currentChapter.translation_status === "ready", display: true });
         const nextChapter = windowChapters[1];
         if (nextChapter?.translation_status === "ready") await loadChapterDetail(nextChapter, { force: true, display: false });

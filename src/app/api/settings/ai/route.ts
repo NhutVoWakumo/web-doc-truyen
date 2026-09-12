@@ -8,12 +8,17 @@ const MIN_CHAR_LIMIT = 1_000;
 const MAX_CHAR_LIMIT = 5_000_000;
 const DEFAULT_TRANSLATIONS_PER_CRON = 1;
 const MAX_TRANSLATIONS_PER_CRON = 5;
+const DEFAULT_TRANSLATION_MODE = "window" as const;
+const DEFAULT_PREFETCH_CHAPTERS = 2;
+const MAX_PREFETCH_CHAPTERS = 5;
 
 type AppSettings = {
   ai_model: string | null;
   daily_request_limit: number | null;
   daily_input_char_limit: number | null;
   translations_per_cron: number | null;
+  translation_mode: "window" | "continuous" | null;
+  prefetch_chapters: number | null;
 };
 
 function asLimit(value: unknown, min: number, max: number, label: string) {
@@ -32,9 +37,15 @@ function vietnamToday() {
 export async function GET(request: NextRequest) {
   try {
     const user = await requireAllowedUser(request);
-    const { data, error } = await user.database.from("app_settings").select("ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron").eq("owner_id", user.id).maybeSingle();
-    if (error) throw error;
-    const config = data as AppSettings | null;
+    const modern = await user.database.from("app_settings").select("ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron,translation_mode,prefetch_chapters").eq("owner_id", user.id).maybeSingle();
+    // A Vercel deploy may arrive milliseconds before the manually-applied
+    // Supabase migration. Keep Settings readable with the old defaults during
+    // that narrow window; saving the new mode still requires the migration.
+    const legacy = modern.error
+      ? await user.database.from("app_settings").select("ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron").eq("owner_id", user.id).maybeSingle()
+      : null;
+    if (modern.error && legacy?.error) throw modern.error;
+    const config = (modern.data ?? legacy?.data) as AppSettings | null;
     const { data: usage, error: usageError } = await user.database.from("ai_daily_usage").select("request_count,input_chars,prompt_tokens,completion_tokens,total_tokens,token_usage_request_count").eq("owner_id", user.id).eq("usage_date", vietnamToday()).maybeSingle();
     if (usageError) throw usageError;
     // The endpoint has already authenticated the reader and model IDs are
@@ -51,7 +62,7 @@ export async function GET(request: NextRequest) {
     const completionTokens = usage?.completion_tokens ?? 0;
     const totalTokens = usage?.total_tokens ?? 0;
     const tokenUsageRequestCount = usage?.token_usage_request_count ?? 0;
-    return NextResponse.json({ configured: Boolean(count), model: config?.ai_model ?? null, translationsPerCron: config?.translations_per_cron ?? DEFAULT_TRANSLATIONS_PER_CRON, budget: { requestsUsed, requestsLimit, sourceCharsUsed, sourceCharsLimit, promptTokens, completionTokens, totalTokens, tokenUsageRequestCount, remainingSourceChars: Math.max(0, sourceCharsLimit - sourceCharsUsed), reached: requestsUsed >= requestsLimit || sourceCharsUsed >= sourceCharsLimit } });
+    return NextResponse.json({ configured: Boolean(count), model: config?.ai_model ?? null, translationsPerCron: config?.translations_per_cron ?? DEFAULT_TRANSLATIONS_PER_CRON, translationMode: config?.translation_mode ?? DEFAULT_TRANSLATION_MODE, prefetchChapters: config?.prefetch_chapters ?? DEFAULT_PREFETCH_CHAPTERS, budget: { requestsUsed, requestsLimit, sourceCharsUsed, sourceCharsLimit, promptTokens, completionTokens, totalTokens, tokenUsageRequestCount, remainingSourceChars: Math.max(0, sourceCharsLimit - sourceCharsUsed), reached: requestsUsed >= requestsLimit || sourceCharsUsed >= sourceCharsLimit } });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể tải Settings." }, { status: 401 });
   }
@@ -60,10 +71,12 @@ export async function GET(request: NextRequest) {
 export async function PUT(request: NextRequest) {
   try {
     const user = await requireAllowedUser(request);
-    const { model, dailyRequestLimit, dailyInputCharLimit, translationsPerCron } = await request.json() as { model?: string; dailyRequestLimit?: unknown; dailyInputCharLimit?: unknown; translationsPerCron?: unknown };
+    const { model, dailyRequestLimit, dailyInputCharLimit, translationsPerCron, translationMode, prefetchChapters } = await request.json() as { model?: string; dailyRequestLimit?: unknown; dailyInputCharLimit?: unknown; translationsPerCron?: unknown; translationMode?: unknown; prefetchChapters?: unknown };
     const requestLimit = asLimit(dailyRequestLimit ?? DEFAULT_REQUEST_LIMIT, 1, MAX_REQUEST_LIMIT, "Số lượt dịch mỗi ngày");
     const charLimit = asLimit(dailyInputCharLimit ?? DEFAULT_CHAR_LIMIT, MIN_CHAR_LIMIT, MAX_CHAR_LIMIT, "Ngân sách ký tự mỗi ngày");
     const batchLimit = asLimit(translationsPerCron ?? DEFAULT_TRANSLATIONS_PER_CRON, 1, MAX_TRANSLATIONS_PER_CRON, "Số chương mỗi lần Worker chạy");
+    const mode = translationMode === "continuous" ? "continuous" : translationMode === "window" || translationMode == null ? "window" : (() => { throw new Error("Chế độ dịch không hợp lệ."); })();
+    const prefetch = asLimit(prefetchChapters ?? DEFAULT_PREFETCH_CHAPTERS, 1, MAX_PREFETCH_CHAPTERS, "Số chương dịch trước");
     if (model) {
       const { data: available } = await serviceDatabase().from("provider_models").select("id").eq("id", model).maybeSingle();
       if (!available) return NextResponse.json({ error: "Model không có trong danh sách Worker đã đồng bộ. Hãy chờ lần chạy kế tiếp." }, { status: 400 });
@@ -71,11 +84,11 @@ export async function PUT(request: NextRequest) {
     const { data: current, error: currentError } = await user.database.from("app_settings").select("ai_model").eq("owner_id", user.id).maybeSingle();
     if (currentError) throw currentError;
     const modelToSave = model || current?.ai_model || null;
-    const { error } = await user.database.from("app_settings").upsert({ owner_id: user.id, ai_model: modelToSave, daily_request_limit: requestLimit, daily_input_char_limit: charLimit, translations_per_cron: batchLimit, updated_at: new Date().toISOString() });
+    const { error } = await user.database.from("app_settings").upsert({ owner_id: user.id, ai_model: modelToSave, daily_request_limit: requestLimit, daily_input_char_limit: charLimit, translations_per_cron: batchLimit, translation_mode: mode, prefetch_chapters: prefetch, updated_at: new Date().toISOString() });
     if (error) throw error;
     await resumeBudgetDeferredJobs(user.id);
     await triggerWorker();
-    return NextResponse.json({ model: modelToSave, dailyRequestLimit: requestLimit, dailyInputCharLimit: charLimit, translationsPerCron: batchLimit });
+    return NextResponse.json({ model: modelToSave, dailyRequestLimit: requestLimit, dailyInputCharLimit: charLimit, translationsPerCron: batchLimit, translationMode: mode, prefetchChapters: prefetch });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể lưu Settings." }, { status: 400 });
   }
