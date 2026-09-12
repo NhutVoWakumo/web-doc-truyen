@@ -24,6 +24,11 @@ const AI_STREAM_IDLE_TIMEOUT_MS = 20_000;
 // reader aborts after 20 seconds without a token. Two minutes is therefore a
 // recovery window, not a normal translation duration.
 const TRANSLATION_STALE_AFTER_MS = 2 * 60_000;
+// Queue delivery between checkpoints is the dominant latency when the model
+// is healthy. A fast first checkpoint may take one more slice in the same
+// consumer; a slow one yields immediately so it never becomes a long worker.
+const FAST_CHECKPOINT_WINDOW_MS = 22_000;
+const MAX_CHECKPOINTS_PER_QUEUE_RUN = 2;
 // Checkpointing and heartbeats must never outlive the Worker invocation. If
 // PostgREST stalls, fail this slice, release the lease, and resume from the
 // durable cursor instead of holding a chapter in “Đang dịch” indefinitely.
@@ -306,12 +311,14 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
     // five-minute translation wake.
     if (continuation) await enqueueTranslationWork(env);
   }
-  // Exactly one upstream stream per Worker invocation. Checkpoints self-wake
-  // only after their DB write completes, so no execution owns a long chapter.
-  // One upstream stream per Worker event is intentional. A second 25-second
-  // stream can make Cloudflare terminate the first event and lose its live
-  // ownership. The reader/relay immediately starts the next checkpoint.
-  for (let count = 0; count < Math.min(1, limits.maxTranslationsPerCron, maxTranslations); count += 1) {
+  // A full chapter is deliberately checkpointed, but paying a fresh Queue
+  // dispatch for every tiny fast slice made reading take minutes. Process a
+  // second slice only when the first one completed inside the fast window;
+  // slow streams still yield after one slice and retain their durable cursor.
+  const translationRunStartedAt = Date.now();
+  const checkpointLimit = Math.min(MAX_CHECKPOINTS_PER_QUEUE_RUN, limits.maxTranslationsPerCron, maxTranslations);
+  for (let count = 0; count < checkpointLimit; count += 1) {
+    if (count > 0 && Date.now() - translationRunStartedAt > FAST_CHECKPOINT_WINDOW_MS) break;
     // Do not call the legacy SQL claimant here. Older Supabase installations
     // hard-coded a three-minute stale cutoff inside that RPC and could mark a
     // healthy, slow SSE stream failed mid-checkpoint. This claimant uses the
