@@ -61,17 +61,21 @@ export async function PUT(request: NextRequest) {
   try {
     const user = await requireAllowedUser(request);
     const { model, dailyRequestLimit, dailyInputCharLimit, translationsPerCron } = await request.json() as { model?: string; dailyRequestLimit?: unknown; dailyInputCharLimit?: unknown; translationsPerCron?: unknown };
-    if (!model) return NextResponse.json({ error: "Hãy chọn model." }, { status: 400 });
     const requestLimit = asLimit(dailyRequestLimit ?? DEFAULT_REQUEST_LIMIT, 1, MAX_REQUEST_LIMIT, "Số lượt dịch mỗi ngày");
     const charLimit = asLimit(dailyInputCharLimit ?? DEFAULT_CHAR_LIMIT, MIN_CHAR_LIMIT, MAX_CHAR_LIMIT, "Ngân sách ký tự mỗi ngày");
     const batchLimit = asLimit(translationsPerCron ?? DEFAULT_TRANSLATIONS_PER_CRON, 1, MAX_TRANSLATIONS_PER_CRON, "Số chương mỗi lần Worker chạy");
-    const { data: available } = await serviceDatabase().from("provider_models").select("id").eq("id", model).maybeSingle();
-    if (!available) return NextResponse.json({ error: "Model không có trong danh sách Worker đã đồng bộ. Hãy chờ lần chạy kế tiếp." }, { status: 400 });
-    const { error } = await user.database.from("app_settings").upsert({ owner_id: user.id, ai_model: model, daily_request_limit: requestLimit, daily_input_char_limit: charLimit, translations_per_cron: batchLimit, updated_at: new Date().toISOString() });
+    if (model) {
+      const { data: available } = await serviceDatabase().from("provider_models").select("id").eq("id", model).maybeSingle();
+      if (!available) return NextResponse.json({ error: "Model không có trong danh sách Worker đã đồng bộ. Hãy chờ lần chạy kế tiếp." }, { status: 400 });
+    }
+    const { data: current, error: currentError } = await user.database.from("app_settings").select("ai_model").eq("owner_id", user.id).maybeSingle();
+    if (currentError) throw currentError;
+    const modelToSave = model || current?.ai_model || null;
+    const { error } = await user.database.from("app_settings").upsert({ owner_id: user.id, ai_model: modelToSave, daily_request_limit: requestLimit, daily_input_char_limit: charLimit, translations_per_cron: batchLimit, updated_at: new Date().toISOString() });
     if (error) throw error;
     await resumeBudgetDeferredJobs(user.id);
     await triggerWorker();
-    return NextResponse.json({ model, dailyRequestLimit: requestLimit, dailyInputCharLimit: charLimit, translationsPerCron: batchLimit });
+    return NextResponse.json({ model: modelToSave, dailyRequestLimit: requestLimit, dailyInputCharLimit: charLimit, translationsPerCron: batchLimit });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "Không thể lưu Settings." }, { status: 400 });
   }

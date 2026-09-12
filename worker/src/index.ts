@@ -3,6 +3,7 @@ interface Env {
   SUPABASE_SERVICE_ROLE_KEY: string;
   AI_BASE_URL: string;
   AI_API_KEY: string;
+  VAULT_ENCRYPTION_KEY?: string;
   SIGNUP_SECRET: string;
   CRAWL_BRIDGE_URL: string;
   CRAWL_BRIDGE_SECRET: string;
@@ -25,6 +26,8 @@ type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "ba
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
 type Chapter = { externalId: string; number: number | null; title: string; novelTitle: string; sourceUrl: string; sourceText: string; contentHash: string; nextUrl: string | null };
 type TokenUsage = { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+type ProviderConfig = { baseUrl: string; apiKey: string; model: string };
+type VaultRow = { id: string; owner_id: string; priority: number; base_url: string; model: string; api_key_ciphertext: string; api_key_iv: string; enabled: boolean };
 type TranslationMemoryKind = "person" | "place" | "faction" | "technique" | "artifact" | "realm" | "term";
 type TranslationMemoryTerm = { source_term: string; translated_term: string; locked: boolean; kind: TranslationMemoryKind; seen_count: number };
 type TranslationMemoryCandidate = { source: string; translation: string; kind: TranslationMemoryKind };
@@ -117,6 +120,10 @@ const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/signup" && request.method === "POST") return signup(request, env);
+    if (url.pathname === "/provider-vault" && request.method === "POST") {
+      if (!env.CRAWL_BRIDGE_SECRET || !constantTimeEqual(request.headers.get("x-crawl-bridge-secret") ?? "", env.CRAWL_BRIDGE_SECRET)) return new Response("Not found", { status: 404 });
+      return providerVault(request, env);
+    }
     // The reader's server route invokes this only after it has atomically put
     // a chapter into the DB queue. The shared server secret means a public
     // Worker URL alone cannot spend AI budget or start arbitrary work.
@@ -184,6 +191,52 @@ async function signup(request: Request, env: Env) {
     return json({ error: "Không thể tạo tài khoản." }, 400);
   }
 }
+
+async function providerVault(request: Request, env: Env) {
+  try {
+    const body = await request.json() as { action?: string; ownerId?: string; baseUrl?: string; apiKey?: string; model?: string; priority?: number };
+    if (!body.ownerId) return json({ error: "Thiếu user." }, 400);
+    if (body.action === "list") {
+      const rows = await rest<Array<Pick<VaultRow, "id" | "priority" | "base_url" | "model" | "enabled">>>(env, `/rest/v1/ai_provider_vaults?owner_id=eq.${body.ownerId}&select=id,priority,base_url,model,enabled&order=priority.asc`);
+      return json({ providers: rows.map((row) => ({ id: row.id, priority: row.priority, baseUrl: row.base_url, model: row.model, enabled: row.enabled })) });
+    }
+    const baseUrl = normalizeProviderUrl(body.baseUrl);
+    if (!body.apiKey) return json({ error: "Nhập API key." }, 400);
+    const models = await fetchProviderModels(baseUrl, body.apiKey);
+    if (body.action === "probe") return json({ models });
+    if (body.action !== "save" || !body.model || !models.includes(body.model)) return json({ error: "Chọn model hợp lệ từ provider." }, 400);
+    const priority = body.priority === 2 || body.priority === 3 ? body.priority : 1;
+    const encrypted = await encryptVaultSecret(env, body.apiKey);
+    await rest(env, "/rest/v1/ai_provider_vaults?on_conflict=owner_id,priority", { method: "POST", headers: { Prefer: "resolution=merge-duplicates" }, body: JSON.stringify({ owner_id: body.ownerId, priority, base_url: baseUrl, model: body.model, api_key_ciphertext: encrypted.ciphertext, api_key_iv: encrypted.iv, enabled: true, updated_at: new Date().toISOString(), last_error: null }) });
+    return json({ ok: true, models });
+  } catch (error) {
+    return json({ error: error instanceof Error ? error.message : "Không thể cấu hình provider." }, 400);
+  }
+}
+
+function normalizeProviderUrl(value: string | undefined) {
+  const url = new URL(value?.trim() ?? "");
+  if (url.protocol !== "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1") throw new Error("Provider phải dùng HTTPS.");
+  return url.toString().replace(/\/$/, "");
+}
+async function fetchProviderModels(baseUrl: string, apiKey: string) {
+  const response = await fetch(`${baseUrl}/models`, { headers: { authorization: `Bearer ${apiKey}` } });
+  const payload = await response.json().catch(() => null) as { data?: Array<{ id?: string }>; error?: { message?: string } } | null;
+  if (!response.ok) throw new Error(payload?.error?.message ?? `Provider HTTP ${response.status}.`);
+  const models = (payload?.data ?? []).map((item) => item.id).filter((id): id is string => Boolean(id));
+  if (!models.length) throw new Error("Provider không trả model nào.");
+  return models;
+}
+async function vaultKey(env: Env) {
+  if (!env.VAULT_ENCRYPTION_KEY) throw new Error("Provider vault chưa được bật trên Worker.");
+  const raw = Uint8Array.from(atob(env.VAULT_ENCRYPTION_KEY), (char) => char.charCodeAt(0));
+  if (raw.byteLength !== 32) throw new Error("VAULT_ENCRYPTION_KEY phải là base64 của 32 bytes.");
+  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+function bytesToBase64(value: Uint8Array) { let text = ""; for (const byte of value) text += String.fromCharCode(byte); return btoa(text); }
+function base64ToBytes(value: string) { return Uint8Array.from(atob(value), (char) => char.charCodeAt(0)); }
+async function encryptVaultSecret(env: Env, value: string) { const iv = crypto.getRandomValues(new Uint8Array(12)); const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await vaultKey(env), new TextEncoder().encode(value)); return { ciphertext: bytesToBase64(new Uint8Array(cipher)), iv: bytesToBase64(iv) }; }
+async function decryptVaultSecret(env: Env, ciphertext: string, iv: string) { const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: base64ToBytes(iv) }, await vaultKey(env), base64ToBytes(ciphertext)); return new TextDecoder().decode(plain); }
 
 async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
   const limits = safetyLimits(env);
@@ -355,10 +408,12 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   if (sourceText.length > limits.charsPerChapter) throw new NonRetriableError("Chương quá dài so với giới hạn an toàn; không gọi AI.");
   const [book] = await rest<{ owner_id: string }[]>(env, `/rest/v1/books?id=eq.${chapter.book_id}&select=owner_id`);
   const [settings] = book ? await rest<{ ai_model: string | null; daily_request_limit: number | null; daily_input_char_limit: number | null; translations_per_cron: number | null }[]>(env, `/rest/v1/app_settings?owner_id=eq.${book.owner_id}&select=ai_model,daily_request_limit,daily_input_char_limit,translations_per_cron`) : [];
-  if (!settings?.ai_model) throw new NonRetriableError("Chưa chọn model dịch.");
-  const [model] = await rest<{ id: string }[]>(env, `/rest/v1/provider_models?id=eq.${encodeURIComponent(settings.ai_model)}&select=id`);
-  if (!model) throw new NonRetriableError("Model đã chọn không còn trong cache của provider.");
-  const perRunLimit = clampLimit(settings.translations_per_cron, 1, 1, limits.maxTranslationsPerCron);
+  if (!book) throw new NonRetriableError("Không tìm thấy chủ sở hữu của truyện.");
+  // A vault configuration is self-contained: it has its own model and does
+  // not depend on the legacy, Worker-global model cache. Resolve it before
+  // reserving budget so a configuration failure never consumes a paid slot.
+  const providers = await loadProviderConfigs(env, book.owner_id, settings?.ai_model ?? null);
+  const perRunLimit = clampLimit(settings?.translations_per_cron, 1, 1, limits.maxTranslationsPerCron);
   const processed = translationsByOwner.get(book.owner_id) ?? 0;
   if (processed >= perRunLimit && cursor === 0) {
     await deferForNextRun(env, job.id, job.attempts);
@@ -368,8 +423,8 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "translating", translation_progress: Math.max(1, Math.round((cursor / sourceText.length) * 100)), translation_chunk_draft: null, translation_error: null, ...(!isRepair && cursor === 0 ? { translation_draft: null, translation_title: null } : {}) }) });
   // The setting is user-adjustable, but the SQL RPC has absolute ceilings.
   // This remains authoritative even if a request or Worker configuration is bad.
-  const requestLimit = clampLimit(settings.daily_request_limit, limits.requestsPerDay, 1, 500);
-  const charLimit = clampLimit(settings.daily_input_char_limit, limits.charsPerDay, 1_000, 5_000_000);
+  const requestLimit = clampLimit(settings?.daily_request_limit, limits.requestsPerDay, 1, 500);
+  const charLimit = clampLimit(settings?.daily_input_char_limit, limits.charsPerDay, 1_000, 5_000_000);
   const budgetInput = isRepair ? chapter.translation_raw_draft!.length : sourceChunk.length;
   const reserved = await rpc<boolean>(env, "reserve_ai_budget", { p_owner_id: book.owner_id, p_input_chars: budgetInput, p_request_limit: requestLimit, p_char_limit: charLimit, p_chapter_limit: limits.charsPerChapter });
   if (!reserved) {
@@ -391,7 +446,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
   // checkpoint comfortably below that runtime ceiling; this remains genuine
   // SSE streaming, just in durable sub-chapter slices.
-  const ai = await openTranslationStream(env, { model: settings.ai_model, temperature: 0.2, max_completion_tokens: 560, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
+  const ai = await openTranslationStream(providers, { temperature: 0.2, max_completion_tokens: 560, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
   const streamed = await readOpenAIStream(ai, async (partial) => {
     const draft = cursor === 0 ? parseStreamingTranslation(partial).content : partial.trim();
     if (!draft) return;
@@ -531,22 +586,47 @@ async function rememberTranslationMemory(env: Env, bookId: string, chapterId: st
   await rpc(env, "prune_translation_memory", { p_book_id: bookId });
 }
 
-async function openTranslationStream(env: Env, payload: Record<string, unknown>) {
-  const endpoint = `${env.AI_BASE_URL.replace(/\/$/, "")}/chat/completions`;
-  const headers = { "content-type": "application/json", authorization: `Bearer ${env.AI_API_KEY}` };
-  const withUsage = await fetchWithStreamStartDeadline(endpoint, headers, { ...payload, stream_options: { include_usage: true } });
-  if (withUsage.ok) return withUsage;
+async function loadProviderConfigs(env: Env, ownerId: string, legacyModel: string | null) {
+  const rows = await rest<VaultRow[]>(env, `/rest/v1/ai_provider_vaults?owner_id=eq.${ownerId}&enabled=eq.true&select=id,owner_id,priority,base_url,model,api_key_ciphertext,api_key_iv,enabled&order=priority.asc`);
+  if (rows.length) return Promise.all(rows.map(async (row) => ({ baseUrl: row.base_url, model: row.model, apiKey: await decryptVaultSecret(env, row.api_key_ciphertext, row.api_key_iv) })));
+  if (!legacyModel || !env.AI_BASE_URL || !env.AI_API_KEY) throw new NonRetriableError("Chưa cấu hình provider và model dịch.");
+  return [{ baseUrl: env.AI_BASE_URL, apiKey: env.AI_API_KEY, model: legacyModel }];
+}
 
-  // Some OpenAI-compatible gateways reject stream_options entirely. Fall back
-  // only for that capability mismatch, preserving the old streaming path and
-  // leaving token usage visibly unavailable rather than breaking reading.
-  const errorText = await withUsage.text();
-  if (withUsage.status !== 400 || !/stream_options|include_usage/i.test(errorText)) {
-    throw new Error(`AI provider HTTP ${withUsage.status}.`);
+async function openTranslationStream(providers: ProviderConfig[], payload: Record<string, unknown>) {
+  let lastError = "Không thể kết nối provider.";
+  for (const provider of providers) {
+    const endpoint = `${provider.baseUrl.replace(/\/$/, "")}/chat/completions`;
+    const headers = { "content-type": "application/json", authorization: `Bearer ${provider.apiKey}` };
+    let withUsage: Response;
+    try {
+      withUsage = await fetchWithStreamStartDeadline(endpoint, headers, { ...payload, model: provider.model, stream_options: { include_usage: true } });
+    } catch {
+      // No HTTP response means no stream and no prose was produced; the next
+      // configured provider is therefore safe to try.
+      lastError = "Provider không phản hồi trước khi bắt đầu stream.";
+      continue;
+    }
+    if (withUsage.ok) return withUsage;
+    lastError = `AI provider HTTP ${withUsage.status}.`;
+    // Fallback only before a stream exists: no duplicate partial prose/token.
+    if (withUsage.status === 408 || withUsage.status === 429 || withUsage.status >= 500) continue;
+    const errorText = await withUsage.text();
+    if (withUsage.status === 400 && /stream_options|include_usage/i.test(errorText)) {
+      let fallback: Response;
+      try {
+        fallback = await fetchWithStreamStartDeadline(endpoint, headers, { ...payload, model: provider.model });
+      } catch {
+        lastError = "Provider không phản hồi trước khi bắt đầu stream.";
+        continue;
+      }
+      if (fallback.ok) return fallback;
+      lastError = `AI provider HTTP ${fallback.status}.`;
+      if (fallback.status === 408 || fallback.status === 429 || fallback.status >= 500) continue;
+    }
+    throw new Error(lastError);
   }
-  const fallback = await fetchWithStreamStartDeadline(endpoint, headers, payload);
-  if (!fallback.ok) throw new Error(`AI provider HTTP ${fallback.status}.`);
-  return fallback;
+  throw new Error(lastError);
 }
 
 async function fetchWithStreamStartDeadline(endpoint: string, headers: Record<string, string>, payload: Record<string, unknown>) {

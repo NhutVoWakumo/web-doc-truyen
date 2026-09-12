@@ -228,6 +228,22 @@ create table if not exists public.provider_models (
   refreshed_at timestamptz not null default now()
 );
 
+-- Per-user provider credentials are ciphertext only. Encryption/decryption
+-- happens exclusively inside the Cloudflare Worker.
+create table if not exists public.ai_provider_vaults (
+  id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references auth.users(id) on delete cascade,
+  priority integer not null check (priority between 1 and 3),
+  base_url text not null,
+  model text not null,
+  api_key_ciphertext text not null,
+  api_key_iv text not null,
+  enabled boolean not null default true,
+  last_error text,
+  updated_at timestamptz not null default now(),
+  unique (owner_id, priority)
+);
+
 -- Immutable safety ledger: a Worker must reserve budget before it can call AI.
 -- The hard limits here are deliberately conservative for a single personal reader.
 create table if not exists public.ai_daily_usage (
@@ -255,6 +271,7 @@ alter table public.translation_jobs enable row level security;
 alter table public.app_settings enable row level security;
 alter table public.app_users enable row level security;
 alter table public.provider_models enable row level security;
+alter table public.ai_provider_vaults enable row level security;
 alter table public.ai_daily_usage enable row level security;
 alter table public.translation_memory_terms enable row level security;
 alter table public.translation_signals enable row level security;
@@ -283,6 +300,8 @@ drop policy if exists "Enabled users read cached models" on public.provider_mode
 drop policy if exists "Authenticated users read cached models" on public.provider_models;
 -- Model IDs are non-sensitive; provider credentials never leave the Worker.
 create policy "Authenticated users read cached models" on public.provider_models for select to authenticated using (true);
+drop policy if exists "Users read provider vault metadata" on public.ai_provider_vaults;
+create policy "Users read provider vault metadata" on public.ai_provider_vaults for select using (auth.uid() = owner_id);
 drop policy if exists "Users read their AI usage" on public.ai_daily_usage;
 create policy "Users read their AI usage" on public.ai_daily_usage for select using (auth.uid() = owner_id);
 drop policy if exists "Users read their translation memory" on public.translation_memory_terms;
