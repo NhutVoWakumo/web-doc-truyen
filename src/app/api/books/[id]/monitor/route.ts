@@ -1,7 +1,8 @@
 import { requireAllowedUser } from "@/lib/access";
 import { NextRequest, NextResponse } from "next/server";
 
-const STALE_AFTER_MS = 3 * 60_000;
+// Keep monitor reporting aligned with the Worker and reader recovery policy.
+const STALE_AFTER_MS = 12 * 60_000;
 
 type ChapterRow = {
   id: string;

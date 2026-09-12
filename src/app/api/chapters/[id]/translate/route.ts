@@ -1,6 +1,10 @@
 import { requireAllowedUser, serviceDatabase } from "@/lib/access";
 import { NextRequest, NextResponse } from "next/server";
 
+// Must match the Worker heartbeat/recovery window. A shorter reader-side
+// cutoff can unlock a healthy slow stream and cause duplicate claims.
+const TRANSLATION_STALE_AFTER_MS = 12 * 60_000;
+
 export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
   try {
     const user = await requireAllowedUser(request);
@@ -52,7 +56,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     // An explicit reader action can rescue a checkpoint after the Worker has
     // stopped. It never restarts a fresh running stream: only queued jobs, or
     // a lock older than the Worker stale cutoff, are returned to the queue.
-    const staleBefore = Date.now() - 3 * 60_000;
+    const staleBefore = Date.now() - TRANSLATION_STALE_AFTER_MS;
     const latestTerminalByChapter = new Map<string, typeof terminalJobs extends Array<infer Job> ? Job : never>();
     for (const job of terminalJobs ?? []) if (!latestTerminalByChapter.has(job.chapter_id)) latestTerminalByChapter.set(job.chapter_id, job);
     const recoverableJobs = isManualRetry

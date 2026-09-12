@@ -20,6 +20,10 @@ interface TranslationQueueBatch { messages: TranslationQueueMessage[]; }
 // stream is rejected.
 const AI_STREAM_START_TIMEOUT_MS = 25_000;
 const AI_STREAM_IDLE_TIMEOUT_MS = 20_000;
+// Checkpointing and heartbeats must never outlive the Worker invocation. If
+// PostgREST stalls, fail this slice, release the lease, and resume from the
+// durable cursor instead of holding a chapter in “Đang dịch” indefinitely.
+const SUPABASE_REQUEST_TIMEOUT_MS = 12_000;
 const CRAWL_EVERY_12_HOURS_CRON = "0 10,22 * * *";
 
 type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "backfill"; start_url: string | null; max_chapters: number; attempts: number };
@@ -534,11 +538,13 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
     const draft = parseStreamingTranslation(partial).content;
     if (!draft) return;
     const estimated = Math.min(95, Math.max(2, Math.round(((cursor + sourceChunk.length * 0.85) / sourceText.length) * 100)));
-    await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_chunk_draft: draft, translation_progress: estimated }) });
-    // A persisted partial is a durable liveness signal. Keep the claim fresh
-    // so the five-minute Cron never mistakes a healthy long stream for a
-    // dead Worker and marks it failed mid-chapter.
-    await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}&status=eq.running`, { method: "PATCH", body: JSON.stringify({ locked_at: new Date().toISOString() }) });
+    // Publish the reader draft and heartbeat together. Sequential writes used
+    // to pause SSE consumption behind a slow DB request, making a healthy
+    // stream look dead and eventually leaving the job locked.
+    await Promise.all([
+      rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_chunk_draft: draft, translation_progress: estimated }) }),
+      rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}&status=eq.running`, { method: "PATCH", body: JSON.stringify({ locked_at: new Date().toISOString() }) }),
+    ]);
   }, async () => {
     // Provider output can arrive in tiny deltas for minutes. Lease liveness
     // must follow incoming tokens, not only the less-frequent UI draft batch.
@@ -867,8 +873,19 @@ async function sha256(value: string) { return [...new Uint8Array(await crypto.su
 function constantTimeEqual(left: string, right: string) { const a = new TextEncoder().encode(left); const b = new TextEncoder().encode(right); if (!a.length || !b.length) return false; let diff = a.length ^ b.length; for (let i = 0; i < Math.max(a.length, b.length); i += 1) diff |= (a[i % a.length] ?? 0) ^ (b[i % b.length] ?? 0); return diff === 0; }
 function adminHeaders(env: Env) { return { apikey: env.SUPABASE_SERVICE_ROLE_KEY, authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`, "content-type": "application/json" }; }
 async function rest<T = unknown>(env: Env, path: string, init: RequestInit = {}) {
-  const response = await fetch(`${env.SUPABASE_URL}${path}`, { ...init, headers: { ...adminHeaders(env), ...init.headers } });
-  const text = await response.text();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SUPABASE_REQUEST_TIMEOUT_MS);
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(`${env.SUPABASE_URL}${path}`, { ...init, headers: { ...adminHeaders(env), ...init.headers }, signal: controller.signal });
+    text = await response.text();
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error("Supabase request timeout.");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
   // A short PostgREST error is sufficient to diagnose schema/RPC issues. Secrets
   // only live in request headers, never in this response or log line.
   if (!response.ok) throw new Error(`Supabase HTTP ${response.status}: ${text.slice(0, 300)}`);
