@@ -207,6 +207,29 @@ async function providerVault(request: Request, env: Env) {
       await rest(env, `/rest/v1/ai_provider_vaults?${providerFilter}`, { method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify({ enabled: body.enabled, updated_at: new Date().toISOString() }) });
       return json({ ok: true });
     }
+    if (body.action === "set-priority") {
+      const priority = body.priority === 2 || body.priority === 3 ? body.priority : 1;
+      const rows = await rest<VaultRow[]>(env, `/rest/v1/ai_provider_vaults?owner_id=eq.${body.ownerId}&select=id,owner_id,priority,base_url,model,api_key_ciphertext,api_key_iv,enabled&order=priority.asc`);
+      const selected = rows.find((row) => row.id === body.providerId);
+      if (!selected) return json({ error: "Provider không còn tồn tại." }, 404);
+      if (selected.priority === priority) return json({ ok: true });
+      const displaced = rows.find((row) => row.priority === priority);
+      if (!displaced) {
+        await rest(env, `/rest/v1/ai_provider_vaults?${providerFilter}`, { method: "PATCH", body: JSON.stringify({ priority, updated_at: new Date().toISOString() }) });
+        return json({ ok: true });
+      }
+      // PostgREST cannot atomically swap a unique column without a dedicated
+      // SQL function. Delete and reinsert just these two ciphertext rows; both
+      // copies remain only in Worker memory during the tiny swap window.
+      const ids = [selected.id, displaced.id].map(encodeURIComponent).join(",");
+      await rest(env, `/rest/v1/ai_provider_vaults?owner_id=eq.${body.ownerId}&id=in.(${ids})`, { method: "DELETE" });
+      const now = new Date().toISOString();
+      await rest(env, "/rest/v1/ai_provider_vaults", { method: "POST", body: JSON.stringify([
+        { ...selected, priority, updated_at: now },
+        { ...displaced, priority: selected.priority, updated_at: now },
+      ]) });
+      return json({ ok: true });
+    }
     if (body.action === "delete") {
       await rest(env, `/rest/v1/ai_provider_vaults?${providerFilter}`, { method: "DELETE", headers: { Prefer: "return=representation" } });
       return json({ ok: true });
