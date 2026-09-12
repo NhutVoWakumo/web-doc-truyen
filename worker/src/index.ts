@@ -239,9 +239,15 @@ async function recoverStaleTranslations(env: Env) {
   // legitimately span many checkpoints; only a job with no durable heartbeat
   // for this whole window is considered abandoned.
   const cutoff = new Date(Date.now() - 12 * 60_000).toISOString();
-  const stale = await rest<Array<{ id: string; chapter_id: string }>>(env, `/rest/v1/translation_jobs?status=eq.running&locked_at=lt.${encodeURIComponent(cutoff)}&select=id,chapter_id&limit=12`);
+  const stale = await rest<Array<{ id: string; chapter_id: string; attempts: number }>>(env, `/rest/v1/translation_jobs?status=eq.running&locked_at=lt.${encodeURIComponent(cutoff)}&select=id,chapter_id,attempts&limit=12`);
   const message = "Lượt dịch bị ngắt giữa chừng; không tự thử lại để tránh tốn token. Hãy bấm ‘Thử dịch lại’ khi sẵn sàng.";
   await Promise.all(stale.map(async (job) => {
+    if (job.attempts < 2) {
+      const retryMessage = "Worker mất heartbeat; sẽ tự khôi phục một lần từ checkpoint đã lưu.";
+      await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date(Date.now() + 45_000).toISOString(), locked_at: null, error_message: retryMessage }) });
+      await setTranslationChapterStatus(env, job.id, "queued", retryMessage);
+      return;
+    }
     await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: message }) });
     // Keep the completed checkpoint. A deliberate retry must resume at its
     // cursor instead of paying to translate it again.
@@ -723,11 +729,21 @@ async function hasReadyTranslationJob(env: Env) {
   const rows = await rest<Array<{ id: string }>>(env, "/rest/v1/translation_jobs?status=eq.queued&next_run_at=lte.now()&select=id&limit=1");
   return rows.length > 0;
 }
-async function retry(env: Env, table: string, id: string, _attempts: number, error: unknown) {
+async function retry(env: Env, table: string, id: string, attempts: number, error: unknown) {
   const message = error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi.";
-  // An upstream request may already have consumed the entire model call before
-  // timing out. Automatic retries multiply that cost and leave readers in a
-  // loop, so recovery is deliberately a user-controlled action only.
+  // Give transient provider/network failures one bounded recovery chance.
+  // A checkpoint is at most ~500 source characters, so the worst case is one
+  // duplicate request — never an unbounded paid loop. Validation, quota and
+  // malformed-output failures remain terminal and require explicit recovery.
+  const retryableTranslationFailure = table === "translation_jobs"
+    && attempts < 2
+    && /AI stream|AI provider HTTP (?:408|409|429|5\d\d)|network|fetch|timeout|aborted/i.test(message);
+  if (retryableTranslationFailure) {
+    const retryMessage = "Provider tạm gián đoạn; Worker sẽ tự thử lại một lần từ checkpoint đã lưu.";
+    await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date(Date.now() + 45_000).toISOString(), locked_at: null, error_message: retryMessage }) });
+    await setTranslationChapterStatus(env, id, "queued", retryMessage);
+    return;
+  }
   await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: message }) });
   if (table === "translation_jobs") await setTranslationChapterStatus(env, id, "failed", message);
 }
