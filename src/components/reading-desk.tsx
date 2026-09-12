@@ -6,7 +6,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import {
   chapterPath,
   readChapterScrollPosition,
@@ -623,9 +623,10 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
 
   const renderedDetail = detail?.id === current?.id ? detail : null;
   const translated = Boolean(renderedDetail?.translated_text);
+  const readerColorStyle = readerColorVariables(preferences.backgroundColor, preferences.textColor);
 
   return (
-    <main className="reader-shell">
+    <main className="reader-shell" style={readerColorStyle}>
       <header className="reader-topbar">
         <button aria-label="Mở mục lục" onClick={() => setMenu(true)} className="reader-icon-button"><List size={20} /></button>
         <p className="reader-topbar__title">{book?.title}</p>
@@ -809,7 +810,7 @@ function FloatingReader({ chapter, detail, previous, next, preferences, pipWindo
     window.localStorage.removeItem("xian-reader:pip-font-size:v1");
   };
   const content = detail?.translated_text ?? joinDraft(detail?.translation_draft, detail?.translation_chunk_draft) ?? detail?.source_text ?? "Đang tải nội dung chương…";
-  return <main className="reader-pip">
+  return <main className="reader-pip" style={readerColorVariables(preferences.backgroundColor, preferences.textColor)}>
     <header className="reader-pip__topbar"><span>Chương {chapter.chapter_number}</span><span className="reader-pip__tools"><button disabled={fontSize <= 13} onClick={() => changeFontSize(fontSize - 1)} aria-label="Giảm cỡ chữ cửa sổ nổi"><Minus size={15} /></button><button onClick={resetFontSize} aria-label="Tự động chỉnh cỡ chữ theo cửa sổ" className={manualFontSize === null ? "is-auto" : ""}>A<span>{fontSize}</span></button><button disabled={fontSize >= 22} onClick={() => changeFontSize(fontSize + 1)} aria-label="Tăng cỡ chữ cửa sổ nổi"><Plus size={15} /></button><button onClick={() => setShowScrollbar((value) => !value)} aria-label={showScrollbar ? "Ẩn thanh cuộn" : "Hiện thanh cuộn"} title={showScrollbar ? "Ẩn thanh cuộn" : "Hiện thanh cuộn"}>{showScrollbar ? <EyeSlash size={16} /> : <Eye size={16} />}</button><button onClick={onClose} aria-label="Đóng cửa sổ nổi"><X size={18} /></button></span></header>
     <section className="reader-pip__document">
       <h1>{cleanTitle(detail?.translation_title ?? chapter.title)}</h1>
@@ -834,6 +835,29 @@ function resetPipScroll(pipWindow: Window) {
 
 function scalePipFont(fullscreenSize: number, pipWidth: number) {
   return Math.min(20, Math.max(14, Math.round(fullscreenSize * Math.min(1, pipWidth / 600))));
+}
+
+function readerColorVariables(background: string, text: string): CSSProperties {
+  return {
+    "--reader-paper": background,
+    "--reader-paper-raised": mixHex(background, text, 0.045),
+    "--reader-paper-overlay": background,
+    "--reader-rule": mixHex(background, text, 0.15),
+    "--reader-rule-strong": mixHex(background, text, 0.27),
+    "--reader-ink": text,
+    "--reader-copy": mixHex(background, text, 0.9),
+    "--reader-muted": mixHex(background, text, 0.66),
+    "--reader-faint": mixHex(background, text, 0.42),
+    "--reader-shadow-drawer": background,
+  } as CSSProperties;
+}
+
+function mixHex(base: string, target: string, ratio: number) {
+  const parse = (value: string) => [1, 3, 5].map((start) => Number.parseInt(value.slice(start, start + 2), 16));
+  const [baseRed, baseGreen, baseBlue] = parse(base);
+  const [targetRed, targetGreen, targetBlue] = parse(target);
+  const channel = (from: number, to: number) => Math.round(from + (to - from) * ratio).toString(16).padStart(2, "0");
+  return `#${channel(baseRed, targetRed)}${channel(baseGreen, targetGreen)}${channel(baseBlue, targetBlue)}`;
 }
 
 function readPipFontSize() {

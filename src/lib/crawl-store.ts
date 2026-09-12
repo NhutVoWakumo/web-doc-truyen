@@ -44,7 +44,7 @@ export async function crawlAndStore(database: Database, bookId: string, options:
 
   const { error: bookError } = await database
     .from("books")
-    .update({ title: chapters[0].novelTitle, source_domain: new URL(chapters[0].sourceUrl).hostname, updated_at: new Date().toISOString() })
+    .update({ source_domain: new URL(chapters[0].sourceUrl).hostname, updated_at: new Date().toISOString() })
     .eq("id", bookId);
   if (bookError) throw bookError;
   return { count: chapters.length, reachedLatest: chapters.at(-1)?.nextChapterUrl === null };

@@ -5,6 +5,8 @@ export type ReaderPreferences = {
   font: ReaderFont;
   dataSaver: boolean;
   tapToScroll: boolean;
+  backgroundColor: string;
+  textColor: string;
 };
 
 export const readerFontOptions: Array<{ id: ReaderFont; label: string; stack: string }> = [
@@ -15,7 +17,7 @@ export const readerFontOptions: Array<{ id: ReaderFont; label: string; stack: st
   { id: "modern", label: "Hiện đại", stack: "ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" },
 ];
 
-export const defaultReaderPreferences: ReaderPreferences = { fontSize: 20, font: "classic", dataSaver: true, tapToScroll: false };
+export const defaultReaderPreferences: ReaderPreferences = { fontSize: 20, font: "classic", dataSaver: true, tapToScroll: false, backgroundColor: "#000000", textColor: "#ffffff" };
 
 const storageKey = "xian-reader:preferences:v1";
 let currentPreferences = defaultReaderPreferences;
@@ -27,7 +29,9 @@ export function readReaderPreferences(): ReaderPreferences {
     const stored = JSON.parse(window.localStorage.getItem(storageKey) ?? "null") as Partial<ReaderPreferences> | null;
     const font = readerFontOptions.some((option) => option.id === stored?.font) ? stored!.font! : defaultReaderPreferences.font;
     const fontSize = Math.min(28, Math.max(16, Number(stored?.fontSize) || defaultReaderPreferences.fontSize));
-    return { font, fontSize, dataSaver: stored?.dataSaver !== false, tapToScroll: stored?.tapToScroll === true };
+    const backgroundColor = validHexColor(stored?.backgroundColor) ? stored.backgroundColor : defaultReaderPreferences.backgroundColor;
+    const textColor = validHexColor(stored?.textColor) ? stored.textColor : defaultReaderPreferences.textColor;
+    return { font, fontSize, dataSaver: stored?.dataSaver !== false, tapToScroll: stored?.tapToScroll === true, backgroundColor, textColor };
   } catch {
     return defaultReaderPreferences;
   }
@@ -68,4 +72,8 @@ export function subscribeReaderPreferences(callback: () => void) {
 
 export function readerFontStack(font: ReaderFont) {
   return readerFontOptions.find((option) => option.id === font)?.stack ?? readerFontOptions[0].stack;
+}
+
+function validHexColor(value: unknown): value is string {
+  return typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
 }
