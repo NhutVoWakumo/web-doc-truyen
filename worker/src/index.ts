@@ -194,11 +194,22 @@ async function signup(request: Request, env: Env) {
 
 async function providerVault(request: Request, env: Env) {
   try {
-    const body = await request.json() as { action?: string; ownerId?: string; baseUrl?: string; apiKey?: string; model?: string; priority?: number };
+    const body = await request.json() as { action?: string; ownerId?: string; providerId?: string; enabled?: boolean; baseUrl?: string; apiKey?: string; model?: string; priority?: number };
     if (!body.ownerId) return json({ error: "Thiếu user." }, 400);
     if (body.action === "list") {
       const rows = await rest<Array<Pick<VaultRow, "id" | "priority" | "base_url" | "model" | "enabled">>>(env, `/rest/v1/ai_provider_vaults?owner_id=eq.${body.ownerId}&select=id,priority,base_url,model,enabled&order=priority.asc`);
       return json({ providers: rows.map((row) => ({ id: row.id, priority: row.priority, baseUrl: row.base_url, model: row.model, enabled: row.enabled })) });
+    }
+    if ((body.action === "set-enabled" || body.action === "delete") && !body.providerId) return json({ error: "Không tìm thấy provider." }, 400);
+    const providerFilter = `id=eq.${encodeURIComponent(body.providerId ?? "")}&owner_id=eq.${body.ownerId}`;
+    if (body.action === "set-enabled") {
+      if (typeof body.enabled !== "boolean") return json({ error: "Trạng thái provider không hợp lệ." }, 400);
+      await rest(env, `/rest/v1/ai_provider_vaults?${providerFilter}`, { method: "PATCH", headers: { Prefer: "return=representation" }, body: JSON.stringify({ enabled: body.enabled, updated_at: new Date().toISOString() }) });
+      return json({ ok: true });
+    }
+    if (body.action === "delete") {
+      await rest(env, `/rest/v1/ai_provider_vaults?${providerFilter}`, { method: "DELETE", headers: { Prefer: "return=representation" } });
+      return json({ ok: true });
     }
     const baseUrl = normalizeProviderUrl(body.baseUrl);
     if (!body.apiKey) return json({ error: "Nhập API key." }, 400);

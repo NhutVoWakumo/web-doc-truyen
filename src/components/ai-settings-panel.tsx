@@ -11,6 +11,7 @@ import type { DeferredInstallPrompt } from "@/components/pwa-registration";
 
 type AIBudget = { requestsUsed: number; requestsLimit: number; sourceCharsUsed: number; sourceCharsLimit: number; promptTokens: number; completionTokens: number; totalTokens: number; tokenUsageRequestCount: number; remainingSourceChars: number; reached: boolean };
 type SettingsResponse = { configured: boolean; model: string | null; translationsPerCron: number; budget: AIBudget; error?: string };
+type VaultProvider = { id: string; priority: number; baseUrl: string; model: string; enabled: boolean };
 
 export function AISettingsPanel() {
   const supabase = useMemo(() => getSupabaseBrowserClient(), []);
@@ -28,7 +29,7 @@ export function AISettingsPanel() {
   const [providerModels, setProviderModels] = useState<string[]>([]);
   const [providerModel, setProviderModel] = useState("");
   const [providerPriority, setProviderPriority] = useState(1);
-  const [vaultProviders, setVaultProviders] = useState<Array<{ id: string; priority: number; baseUrl: string; model: string }>>([]);
+  const [vaultProviders, setVaultProviders] = useState<VaultProvider[]>([]);
   const [installPrompt, setInstallPrompt] = useState<DeferredInstallPrompt | null>(() => typeof window === "undefined" ? null : window.__xianInstallPrompt ?? null);
   const [installed, setInstalled] = useState(() => typeof window !== "undefined" && (window.matchMedia("(display-mode: standalone)").matches || Boolean((navigator as Navigator & { standalone?: boolean }).standalone)));
   const readerHref = useSyncExternalStore(subscribeLastReaderPath, readLastReaderPath, () => "/");
@@ -131,7 +132,7 @@ export function AISettingsPanel() {
   const providerRequest = useCallback(async (body: Record<string, unknown>) => {
     if (!session) throw new Error("Bạn cần đăng nhập.");
     const response = await fetch("/api/settings/providers", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${session.access_token}` }, body: JSON.stringify(body) });
-    const payload = await response.json() as { models?: string[]; providers?: Array<{ id: string; priority: number; baseUrl: string; model: string }>; error?: string };
+    const payload = await response.json() as { models?: string[]; providers?: VaultProvider[]; error?: string };
     if (!response.ok) throw new Error(payload.error ?? "Không thể kết nối provider.");
     return payload;
   }, [session]);
@@ -159,6 +160,35 @@ export function AISettingsPanel() {
       setNotice("Đã lưu provider an toàn trong vault.");
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Không thể lưu provider.");
+    } finally {
+      setLoading(false);
+    }
+  }
+  async function setProviderEnabled(provider: VaultProvider, enabled: boolean) {
+    try {
+      setLoading(true);
+      setNotice(null);
+      await providerRequest({ action: "set-enabled", providerId: provider.id, enabled });
+      const result = await providerRequest({ action: "list" });
+      setVaultProviders(result.providers ?? []);
+      setNotice(enabled ? "Đã bật provider." : "Đã tắt provider. Worker sẽ bỏ qua nó.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Không thể cập nhật provider.");
+    } finally {
+      setLoading(false);
+    }
+  }
+  async function deleteProvider(provider: VaultProvider) {
+    if (!window.confirm(`Xóa ${provider.priority === 1 ? "Provider chính" : `Fallback ${provider.priority - 1}`}? API key mã hóa của provider này sẽ không thể khôi phục.`)) return;
+    try {
+      setLoading(true);
+      setNotice(null);
+      await providerRequest({ action: "delete", providerId: provider.id });
+      const result = await providerRequest({ action: "list" });
+      setVaultProviders(result.providers ?? []);
+      setNotice("Đã xóa provider khỏi vault.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Không thể xóa provider.");
     } finally {
       setLoading(false);
     }
@@ -206,7 +236,7 @@ export function AISettingsPanel() {
             <button type="button" disabled={loading || !providerUrl || !providerKey} onClick={() => void probeProvider()} className="inline-flex w-fit items-center gap-2 rounded-xl bg-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-white transition active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-50">{loading && <CircleNotch className="animate-spin" size={16} />}{loading ? "Đang kiểm tra…" : "Kết nối & tải model"}</button>
             {providerModels.length > 0 && <div className="grid gap-4 rounded-xl border border-[var(--line)] p-4 sm:grid-cols-2"><label className="grid gap-2 text-sm font-medium">Model<select value={providerModel} onChange={(event) => setProviderModel(event.target.value)} className="rounded-xl border border-[var(--line)] bg-transparent px-3 py-2.5 font-normal outline-none focus:border-[var(--jade)]">{providerModels.map((item) => <option value={item} key={item}>{item}</option>)}</select></label><label className="grid gap-2 text-sm font-medium">Vai trò<select value={providerPriority} onChange={(event) => setProviderPriority(Number(event.target.value))} className="rounded-xl border border-[var(--line)] bg-transparent px-3 py-2.5 font-normal outline-none focus:border-[var(--jade)]"><option value={1}>Provider chính</option><option value={2}>Fallback 1</option><option value={3}>Fallback 2</option></select></label><button type="button" disabled={loading || !providerModel} onClick={() => void saveProvider()} className="sm:col-span-2 inline-flex w-fit items-center gap-2 rounded-xl border border-[var(--jade)] px-4 py-2.5 text-sm font-semibold text-[var(--jade)] transition hover:bg-[var(--jade-soft)] active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-50">Lưu vào vault</button></div>}
           </div>
-          {vaultProviders.length > 0 && <div className="mt-6 border-t border-[var(--line)] pt-5"><p className="text-sm font-medium">Thứ tự đang dùng</p><div className="mt-3 grid gap-2">{vaultProviders.map((item) => <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--paper)] px-4 py-3 text-sm"><span className="font-medium">{item.priority === 1 ? "Provider chính" : `Fallback ${item.priority - 1}`}</span><span className="truncate text-[var(--muted)]">{item.baseUrl.replace(/^https?:\/\//, "")} · {item.model}</span></div>)}</div><p className="mt-3 text-xs leading-5 text-[var(--muted)]">Lưu một provider vào cùng vai trò sẽ thay thế cấu hình cũ. Worker chỉ chuyển fallback nếu provider trước lỗi trước khi bắt đầu stream.</p></div>}
+          {vaultProviders.length > 0 && <div className="mt-6 border-t border-[var(--line)] pt-5"><p className="text-sm font-medium">Thứ tự đang dùng</p><div className="mt-3 grid gap-2">{vaultProviders.map((item) => <div key={item.id} className={`rounded-xl border px-4 py-3 text-sm ${item.enabled ? "border-[var(--line)] bg-[var(--paper)]" : "border-dashed border-[var(--line)] opacity-60"}`}><div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">{item.priority === 1 ? "Provider chính" : `Fallback ${item.priority - 1}`}{!item.enabled && <span className="ml-2 text-xs font-normal text-[var(--muted)]">Đã tắt</span>}</span><span className="truncate text-[var(--muted)]">{item.baseUrl.replace(/^https?:\/\//, "")} · {item.model}</span></div><div className="mt-3 flex items-center gap-2"><button type="button" disabled={loading} onClick={() => void setProviderEnabled(item, !item.enabled)} className="rounded-lg border border-[var(--line)] px-3 py-1.5 text-xs font-medium transition hover:border-[var(--jade)] hover:text-[var(--jade)] disabled:opacity-50">{item.enabled ? "Tắt" : "Bật lại"}</button><button type="button" disabled={loading} onClick={() => void deleteProvider(item)} className="rounded-lg border border-red-500/30 px-3 py-1.5 text-xs font-medium text-red-500 transition hover:bg-red-500/10 disabled:opacity-50">Xóa</button></div></div>)}</div><p className="mt-3 text-xs leading-5 text-[var(--muted)]">Lưu một provider vào cùng vai trò sẽ thay thế cấu hình cũ. Worker chỉ dùng provider đang bật và chỉ chuyển fallback nếu provider trước lỗi trước khi bắt đầu stream.</p></div>}
         </section>
       </div>
     </main>
