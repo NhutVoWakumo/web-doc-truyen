@@ -691,7 +691,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
               </article>}
 
           {current.translation_status !== "ready" && renderedDetail?.translation_error && <p className="reader-notice">{renderedDetail.translation_error}</p>}
-          {current.translation_status === "translating" && <p className="reader-recovery-hint">Nếu tiến độ không đổi quá 12 phút, bấm “Khôi phục checkpoint”. Phần đã dịch sẽ được giữ lại.</p>}
+          {current.translation_status === "translating" && <p className="reader-recovery-hint">Nếu tiến độ không đổi quá 2 phút, bấm “Khôi phục checkpoint”. Phần đã dịch sẽ được giữ lại.</p>}
 
           <nav className="reader-nav">
             <NavButton disabled={currentIndex <= 0} click={() => openChapter(chapters[currentIndex - 1])}><ArrowLeft /> Chương trước</NavButton>

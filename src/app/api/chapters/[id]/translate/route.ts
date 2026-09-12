@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 // Must match the Worker heartbeat/recovery window. A shorter reader-side
 // cutoff can unlock a healthy slow stream and cause duplicate claims.
-const TRANSLATION_STALE_AFTER_MS = 12 * 60_000;
+const TRANSLATION_STALE_AFTER_MS = 2 * 60_000;
 
 export async function POST(request: NextRequest, context: { params: Promise<{ id: string }> }) {
   try {

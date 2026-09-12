@@ -20,6 +20,10 @@ interface TranslationQueueBatch { messages: TranslationQueueMessage[]; }
 // stream is rejected.
 const AI_STREAM_START_TIMEOUT_MS = 25_000;
 const AI_STREAM_IDLE_TIMEOUT_MS = 20_000;
+// A healthy stream writes a heartbeat at least every five seconds and its
+// reader aborts after 20 seconds without a token. Two minutes is therefore a
+// recovery window, not a normal translation duration.
+const TRANSLATION_STALE_AFTER_MS = 2 * 60_000;
 // Checkpointing and heartbeats must never outlive the Worker invocation. If
 // PostgREST stalls, fail this slice, release the lease, and resume from the
 // durable cursor instead of holding a chapter in “Đang dịch” indefinitely.
@@ -311,7 +315,7 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
     // Do not call the legacy SQL claimant here. Older Supabase installations
     // hard-coded a three-minute stale cutoff inside that RPC and could mark a
     // healthy, slow SSE stream failed mid-checkpoint. This claimant uses the
-    // Worker’s 12-minute heartbeat policy instead.
+    // Worker’s explicit heartbeat policy instead.
     const job = await claimTranslationJob(env);
     if (!job) break;
     let continuation = false;
@@ -347,7 +351,7 @@ async function claimTranslationJob(env: Env): Promise<TranslationJob | null> {
     if (!ownerId || !await acquireTranslationLease(env, ownerId)) continue;
     let claimed: TranslationJob | null = null;
     try {
-      const cutoff = new Date(Date.now() - 12 * 60_000).toISOString();
+      const cutoff = new Date(Date.now() - TRANSLATION_STALE_AFTER_MS).toISOString();
       const active = await rest<TranslationJobWithOwner[]>(env, `/rest/v1/translation_jobs?status=eq.running&locked_at=gte.${encodeURIComponent(cutoff)}&select=id,chapter_id,chapters!inner(books!inner(owner_id))&limit=20`);
       const hasActiveOwner = active.some((job) => firstRelation(firstRelation(job.chapters)?.books)?.owner_id === ownerId);
       if (hasActiveOwner) continue;
@@ -382,7 +386,7 @@ async function recoverStaleTranslations(env: Env) {
   // `locked_at` is refreshed by streaming progress below. A long chapter may
   // legitimately span many checkpoints; only a job with no durable heartbeat
   // for this whole window is considered abandoned.
-  const cutoff = new Date(Date.now() - 12 * 60_000).toISOString();
+  const cutoff = new Date(Date.now() - TRANSLATION_STALE_AFTER_MS).toISOString();
   const stale = await rest<Array<{ id: string; chapter_id: string; attempts: number }>>(env, `/rest/v1/translation_jobs?status=eq.running&locked_at=lt.${encodeURIComponent(cutoff)}&select=id,chapter_id,attempts&limit=12`);
   const message = "Lượt dịch bị ngắt giữa chừng; không tự thử lại để tránh tốn token. Hãy bấm ‘Thử dịch lại’ khi sẵn sàng.";
   let requeued = false;
