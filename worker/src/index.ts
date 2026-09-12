@@ -279,12 +279,16 @@ async function decryptVaultSecret(env: Env, ciphertext: string, iv: string) { co
 async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
   const limits = safetyLimits(env);
   const translationsByOwner = new Map<string, number>();
-  await recoverStaleTranslations(env);
+  const recoveredStaleCheckpoint = await recoverStaleTranslations(env);
   // A cancelled/expired job used to leave the chapter labelled "queued" even
   // though nothing could ever claim it. Reconcile that display state before
   // accepting any new reader work; this never queues or calls the provider.
   await rpc(env, "reconcile_translation_states");
   await refreshModels(env).catch((error) => console.error("Model refresh failed", error instanceof Error ? error.message : "Unknown provider error"));
+  // Recovery only changes durable state. Send a fresh queue message so the
+  // checkpoint resumes promptly rather than waiting for the next five-minute
+  // Cron tick; the attempts ceiling still bounds this to one automatic retry.
+  if (recoveredStaleCheckpoint) await wakeNextTranslationChunk(env);
   for (let count = 0; count < 1; count += 1) {
     const [job] = await rpc<CrawlJob[]>(env, "claim_crawl_job");
     if (!job) break;
@@ -378,11 +382,13 @@ async function recoverStaleTranslations(env: Env) {
   const cutoff = new Date(Date.now() - 12 * 60_000).toISOString();
   const stale = await rest<Array<{ id: string; chapter_id: string; attempts: number }>>(env, `/rest/v1/translation_jobs?status=eq.running&locked_at=lt.${encodeURIComponent(cutoff)}&select=id,chapter_id,attempts&limit=12`);
   const message = "Lượt dịch bị ngắt giữa chừng; không tự thử lại để tránh tốn token. Hãy bấm ‘Thử dịch lại’ khi sẵn sàng.";
+  let requeued = false;
   await Promise.all(stale.map(async (job) => {
     if (job.attempts < 2) {
       const retryMessage = "Worker mất heartbeat; sẽ tự khôi phục một lần từ checkpoint đã lưu.";
-      await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date(Date.now() + 45_000).toISOString(), locked_at: null, error_message: retryMessage }) });
+      await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date().toISOString(), locked_at: null, error_message: retryMessage }) });
       await setTranslationChapterStatus(env, job.id, "queued", retryMessage);
+      requeued = true;
       return;
     }
     await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "failed", finished_at: new Date().toISOString(), locked_at: null, error_message: message }) });
@@ -390,6 +396,7 @@ async function recoverStaleTranslations(env: Env) {
     // cursor instead of paying to translate it again.
     await rest(env, `/rest/v1/chapters?id=eq.${job.chapter_id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "failed", translation_chunk_draft: null, translation_error: message }) });
   }));
+  return requeued;
 }
 
 async function scheduleCrawlJobs(env: Env) {
