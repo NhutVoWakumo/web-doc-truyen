@@ -395,6 +395,10 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
     // so the five-minute Cron never mistakes a healthy long stream for a
     // dead Worker and marks it failed mid-chapter.
     await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}&status=eq.running`, { method: "PATCH", body: JSON.stringify({ locked_at: new Date().toISOString() }) });
+  }, async () => {
+    // Provider output can arrive in tiny deltas for minutes. Lease liveness
+    // must follow incoming tokens, not only the less-frequent UI draft batch.
+    await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}&status=eq.running`, { method: "PATCH", body: JSON.stringify({ locked_at: new Date().toISOString() }) });
   });
   console.info("Translation checkpoint stream completed", { jobId: job.id, chapterId: chapter.id, cursor, outputChars: streamed.content.length });
   const raw = streamed.content;
@@ -552,7 +556,7 @@ async function fetchWithStreamStartDeadline(endpoint: string, headers: Record<st
   }
 }
 
-async function readOpenAIStream(response: Response, onProgress: (partial: string) => Promise<void>) {
+async function readOpenAIStream(response: Response, onProgress: (partial: string) => Promise<void>, onHeartbeat: () => Promise<void>) {
   if (!response.body) throw new Error("AI provider không trả stream bản dịch.");
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -561,6 +565,8 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   let receivedFirstToken = false;
   let usage: TokenUsage | null = null;
   let lastReported = 0;
+  let tokenSinceHeartbeat = false;
+  let lastHeartbeatAt = 0;
   const readWithIdleDeadline = async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -585,6 +591,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
         console.info("AI stream received first token");
       }
       content += delta;
+      if (delta) tokenSinceHeartbeat = true;
       if (chunk.usage) usage = chunk.usage;
       return Boolean(choice?.finish_reason);
     } catch {
@@ -607,6 +614,11 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? "";
     for (const line of lines) finished = consume(line) || finished;
+    if (tokenSinceHeartbeat && Date.now() - lastHeartbeatAt >= 5_000) {
+      await onHeartbeat();
+      lastHeartbeatAt = Date.now();
+      tokenSinceHeartbeat = false;
+    }
     if (content.length - lastReported >= 180) { await onProgress(content); lastReported = content.length; }
     if (done || finished) {
       if (finished && !done) await reader.cancel();
