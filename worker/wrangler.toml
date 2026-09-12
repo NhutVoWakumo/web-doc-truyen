@@ -13,9 +13,10 @@ enabled = true
 enabled = true
 
 [triggers]
-# Every five minutes is only a lightweight queue wake. Source crawling runs
-# separately at 05:00 and 17:00 Asia/Ho_Chi_Minh (22:00 and 10:00 UTC).
-crons = ["*/5 * * * *", "0 10,22 * * *"]
+# Every minute only reaps a genuinely stale durable checkpoint; it makes no
+# provider call. The five-minute trigger remains the normal queue wake.
+# Source crawling runs separately at 05:00 and 17:00 Asia/Ho_Chi_Minh.
+crons = ["* * * * *", "*/5 * * * *", "0 10,22 * * *"]
 
 [[queues.producers]]
 binding = "TRANSLATION_QUEUE"

@@ -38,6 +38,10 @@ const MAX_TRANSIENT_TRANSLATION_ATTEMPTS = 3;
 // durable cursor instead of holding a chapter in “Đang dịch” indefinitely.
 const SUPABASE_REQUEST_TIMEOUT_MS = 12_000;
 const CRAWL_EVERY_12_HOURS_CRON = "0 10,22 * * *";
+// This is intentionally separate from the five-minute queue wake. It only
+// inspects durable job heartbeats and emits work when it actually recovers a
+// stale checkpoint; it never contacts an AI provider or refreshes models.
+const TRANSLATION_STALE_REAPER_CRON = "* * * * *";
 
 type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "backfill"; start_url: string | null; max_chapters: number; attempts: number };
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
@@ -164,6 +168,16 @@ const worker = {
     // only queues source-only work; it never invokes the AI provider.
     if (event.cron === CRAWL_EVERY_12_HOURS_CRON) {
       ctx.waitUntil(scheduleCrawlJobs(env));
+      return;
+    }
+    if (event.cron === TRANSLATION_STALE_REAPER_CRON) {
+      ctx.waitUntil(recoverStaleTranslations(env).then(async (recovered) => {
+        // Only a genuinely stale checkpoint creates a queue message. The
+        // once-per-minute reaper is therefore a cheap DB liveness check, not
+        // a stream/model polling loop and cannot consume translation quota on
+        // an otherwise healthy reader.
+        if (recovered) await wakeNextTranslationChunk(env);
+      }));
       return;
     }
     // The frequent schedule is only a durable queue wake for pending work.
