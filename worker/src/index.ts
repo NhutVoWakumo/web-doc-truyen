@@ -351,7 +351,11 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
       // lets SQL expire this short lease instead of multiplying streams.
       await rpc(env, "release_translation_worker_lease", { p_job_id: job.id }).catch((error) => console.error("Translation lease release failed", error instanceof Error ? error.message : "unknown error"));
     }
-    if (continuation) await wakeNextTranslationChunk(env);
+    // A terminal failure must not strand a later ready chapter behind it.
+    // `hasReadyTranslationJob` also keeps deferrals (budget / future schedule)
+    // quiet, so this cannot turn a failed checkpoint into a wake-loop or an
+    // extra provider attempt.
+    if (continuation || await hasReadyTranslationJob(env)) await wakeNextTranslationChunk(env);
   }
 }
 
