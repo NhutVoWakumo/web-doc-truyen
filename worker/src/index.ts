@@ -18,10 +18,13 @@ interface TranslationQueueBatch { messages: TranslationQueueMessage[]; }
 // Liveness limits, not a total translation deadline. The provider can take a
 // while to open a healthy SSE stream when busy; after that only a truly silent
 // stream is rejected.
-const AI_STREAM_START_TIMEOUT_MS = 25_000;
-const AI_STREAM_IDLE_TIMEOUT_MS = 20_000;
+// Some providers legitimately need a longer first-token/thinking gap on a
+// dense xianxia passage. These are liveness limits, not UX deadlines: cutting
+// a healthy slow stream at 20–25 seconds was creating avoidable retries.
+const AI_STREAM_START_TIMEOUT_MS = 45_000;
+const AI_STREAM_IDLE_TIMEOUT_MS = 45_000;
 // A healthy stream writes a heartbeat at least every five seconds and its
-// reader aborts after 20 seconds without a token. Two minutes is therefore a
+// reader aborts after 45 seconds without a token. Two minutes is therefore a
 // recovery window, not a normal translation duration.
 const TRANSLATION_STALE_AFTER_MS = 2 * 60_000;
 // Queue delivery between checkpoints is the dominant latency when the model
@@ -29,10 +32,10 @@ const TRANSLATION_STALE_AFTER_MS = 2 * 60_000;
 // consumer; a slow one yields immediately so it never becomes a long worker.
 const FAST_CHECKPOINT_WINDOW_MS = 22_000;
 const MAX_CHECKPOINTS_PER_QUEUE_RUN = 2;
-// Initial attempt plus two bounded recoveries. This absorbs ordinary provider
-// and network blips, while guaranteeing a pathological checkpoint cannot
-// retry indefinitely or drain the daily budget.
-const MAX_TRANSIENT_TRANSLATION_ATTEMPTS = 3;
+// Initial attempt plus four checkpoint-resume recoveries. The cap is per
+// checkpoint (it resets only after a durable slice), and the daily request /
+// character budget remains the hard circuit breaker against provider loops.
+const MAX_TRANSIENT_TRANSLATION_ATTEMPTS = 5;
 // Checkpointing and heartbeats must never outlive the Worker invocation. If
 // PostgREST stalls, fail this slice, release the lease, and resume from the
 // durable cursor instead of holding a chapter in “Đang dịch” indefinitely.
