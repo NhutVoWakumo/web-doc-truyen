@@ -44,6 +44,9 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
   const [loading, setLoading] = useState(true);
   const [waking, setWaking] = useState(false);
   const [wakeMessage, setWakeMessage] = useState<string | null>(null);
+  const [emergencyOpen, setEmergencyOpen] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [emergencyMessage, setEmergencyMessage] = useState<string | null>(null);
 
   const load = useCallback(async (activeSession: Session | null, quiet = false) => {
     if (!activeSession) return;
@@ -71,6 +74,14 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
     document.addEventListener("visibilitychange", refresh);
     return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
   }, [load, session]);
+  useEffect(() => {
+    if (!emergencyOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !restarting) setEmergencyOpen(false);
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [emergencyOpen, restarting]);
 
   const wake = async () => {
     if (!session || waking) return;
@@ -85,6 +96,22 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
     finally { setWaking(false); }
   };
 
+  const emergencyRestart = async () => {
+    if (!session || restarting) return;
+    setRestarting(true); setEmergencyMessage(null);
+    try {
+      const response = await fetch(`/api/books/${bookId}/monitor/emergency`, { method: "POST", headers: headers(session), cache: "no-store" });
+      const result = await response.json() as { error?: string; message?: string; recovered?: number; protectedRunning?: number };
+      if (!response.ok) throw new Error(result.error ?? "Không thể khởi động lại luồng dịch.");
+      setEmergencyMessage(result.message ?? "Đã khởi động lại luồng dịch an toàn.");
+      setEmergencyOpen(false);
+      window.setTimeout(() => void load(session, true), 1_200);
+    } catch (reason) {
+      setEmergencyMessage(reason instanceof Error ? reason.message : "Không thể khởi động lại luồng dịch.");
+      setEmergencyOpen(false);
+    } finally { setRestarting(false); }
+  };
+
   if (!supabase) return <main className="monitor-shell"><section className="monitor-empty"><WarningCircle size={28} /><h1>Supabase chưa được cấu hình</h1></section></main>;
   if (!session && !loading) return <main className="monitor-shell"><section className="monitor-empty"><WarningCircle size={28} /><h1>Đăng nhập để xem bảng trực</h1><Link href={`/books/${bookId}`} className="monitor-button">Mở trình đọc</Link></section></main>;
   if (loading && !monitor) return <main className="monitor-shell"><div className="monitor-skeleton" aria-label="Đang tải bảng theo dõi"><i /><i /><i /><i /></div></main>;
@@ -95,9 +122,10 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
   return <main className="monitor-shell">
     <header className="monitor-header">
       <div className="monitor-header__title"><Link href={`/books/${bookId}${monitor.book.last_read_number ? `/chapters/${monitor.book.last_read_number}` : ""}`} className="monitor-back"><ArrowLeft size={16} /> Quay lại đọc</Link><p className="monitor-kicker">Bảng trực · {monitor.book.source_domain}</p><h1>{monitor.book.title}</h1><p>Ảnh chụp trạng thái lúc {timeFormatter.format(new Date(monitor.generatedAt))}; tự làm mới khi màn hình đang mở.</p></div>
-      <div className="monitor-header__actions"><button className="monitor-icon-button" title="Làm mới" aria-label="Làm mới" onClick={() => void load(session)}><ArrowClockwise size={18} /></button><button className="monitor-button" disabled={waking} onClick={() => void wake()}>{waking ? "Đang gửi…" : "Đánh thức Worker"}</button></div>
+      <div className="monitor-header__actions"><button className="monitor-icon-button" title="Làm mới" aria-label="Làm mới" onClick={() => void load(session)}><ArrowClockwise size={18} /></button><button className="monitor-button monitor-button--danger" disabled={restarting} onClick={() => setEmergencyOpen(true)}><WarningCircle size={17} /> Khởi động khẩn cấp</button><button className="monitor-button" disabled={waking} onClick={() => void wake()}>{waking ? "Đang gửi…" : "Đánh thức Worker"}</button></div>
     </header>
     {wakeMessage && <p className="monitor-notice" role="status">{wakeMessage}</p>}
+    {emergencyMessage && <p className="monitor-notice" role="status">{emergencyMessage}</p>}
     <section className={`monitor-status ${hasIssue ? "is-issue" : ""}`}><Pulse size={19} /><div><strong>{queueLabel}</strong><span>{monitor.queue.stale ? `${monitor.queue.stale} job không có heartbeat quá 2 phút cần kiểm tra.` : monitor.queue.active ? `${monitor.queue.active} job đang tồn tại; Worker sẽ chỉ lấy một stream mỗi lượt.` : "Không có lỗi hoặc job dịch đang kẹt được ghi nhận."}</span></div>{monitor.queue.oldestQueuedAt && <small>Job chờ lâu nhất: {relativeTime(monitor.queue.oldestQueuedAt)}</small>}</section>
     <section className="monitor-board">
       <div className="monitor-main">
@@ -111,5 +139,23 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
       </aside>
     </section>
     {error && <p className="monitor-error" role="alert">Lần làm mới gần nhất thất bại: {error}</p>}
+    {emergencyOpen && <div className="monitor-dialog-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !restarting) setEmergencyOpen(false); }}>
+      <section className="monitor-dialog" role="dialog" aria-modal="true" aria-labelledby="emergency-title" aria-describedby="emergency-description">
+        <div className="monitor-dialog__mark"><WarningCircle size={24} weight="fill" /></div>
+        <p className="monitor-kicker">Phục hồi có kiểm soát</p>
+        <h2 id="emergency-title">Khởi động lại luồng dịch?</h2>
+        <div id="emergency-description" className="monitor-dialog__copy">
+          <p>Nút này chỉ xử lý chương hiện tại và số chương đọc trước đã cấu hình. Nó không tạo job cho toàn bộ truyện.</p>
+          <ul>
+            <li>Giữ nguyên chương và checkpoint đã dịch xong.</li>
+            <li>Chỉ bỏ phần stream dở bị lỗi hoặc mất heartbeat.</li>
+            <li>Không reset một Worker vẫn còn heartbeat khỏe.</li>
+            <li>Đánh thức Worker đúng một lần và vẫn tuân thủ giới hạn AI hằng ngày.</li>
+          </ul>
+          <p className="monitor-dialog__warning">Nếu request cũ đã tới provider trước khi bị mất kết nối, provider vẫn có thể đã tính token cho phần đó.</p>
+        </div>
+        <div className="monitor-dialog__actions"><button className="monitor-button monitor-button--quiet" disabled={restarting} onClick={() => setEmergencyOpen(false)}>Hủy</button><button className="monitor-button monitor-button--confirm-danger" disabled={restarting} onClick={() => void emergencyRestart()}>{restarting ? "Đang phục hồi…" : "Khởi động lại an toàn"}</button></div>
+      </section>
+    </div>}
   </main>;
 }
