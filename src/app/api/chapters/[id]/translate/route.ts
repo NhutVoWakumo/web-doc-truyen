@@ -133,6 +133,20 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       const { error: retryError } = await database.from("translation_jobs").update({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, finished_at: null, error_message: null }).in("chapter_id", failedIds).in("status", ["failed", "cancelled"]);
       if (retryError) throw retryError;
     }
+    const chunkRetryChapterIds = [...new Set([...recoveredChapterIds, ...failedIds])];
+    if (chunkRetryChapterIds.length) {
+      // Manual retry reopens only the unfinished durable slice. Completed
+      // slices remain immutable and are never sent to the provider again.
+      const { error: chunkRetryError } = await database
+        .from("translation_chunks")
+        .update({ status: "queued", attempts: 0, claim_token: null, locked_at: null, finished_at: null, error_message: null })
+        .in("chapter_id", chunkRetryChapterIds)
+        .eq("status", "failed");
+      // Vercel and the independently deployed DB migration may overlap for a
+      // minute. Preserve the legacy retry path only for that known schema
+      // cache miss; every other database error must still surface.
+      if (chunkRetryError && !/PGRST205|translation_chunks/i.test(chunkRetryError.message)) throw chunkRetryError;
+    }
     const { data: retriedJobs, error: retriedError } = failedIds.length
       ? await database.from("translation_jobs").select("chapter_id").in("chapter_id", failedIds).eq("status", "queued")
       : { data: [], error: null };

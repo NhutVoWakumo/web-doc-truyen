@@ -169,6 +169,33 @@ alter table public.translation_jobs drop constraint if exists translation_jobs_s
 alter table public.translation_jobs add constraint translation_jobs_status_check check (status in ('queued', 'running', 'done', 'failed', 'cancelled'));
 create unique index if not exists one_active_translation_job_per_chapter on public.translation_jobs (chapter_id) where status in ('queued', 'running');
 
+-- Each source slice is independently committed. If a Worker disappears after
+-- the provider responded, the next attempt reuses this row instead of paying
+-- to translate already completed prose again.
+create table if not exists public.translation_chunks (
+  id uuid primary key default gen_random_uuid(),
+  chapter_id uuid not null references public.chapters(id) on delete cascade,
+  source_start integer not null check (source_start >= 0),
+  source_end integer not null check (source_end > source_start),
+  source_hash text not null,
+  status text not null default 'queued' check (status in ('queued', 'running', 'done', 'failed')),
+  attempts integer not null default 0 check (attempts >= 0),
+  claim_token uuid,
+  translated_text text,
+  translated_title text,
+  draft_text text,
+  next_run_at timestamptz not null default now(),
+  locked_at timestamptz,
+  error_message text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  finished_at timestamptz,
+  unique (chapter_id, source_start, source_hash)
+);
+create index if not exists translation_chunks_chapter_idx on public.translation_chunks (chapter_id, source_start);
+create index if not exists translation_chunks_recovery_idx on public.translation_chunks (status, locked_at) where status = 'running';
+alter table public.translation_chunks enable row level security;
+
 -- Cron, reader wake and checkpoint relay can overlap. Keep one upstream AI
 -- stream per owner, with an expiry if Cloudflare ends detached work abruptly.
 create table if not exists public.translation_worker_leases (
@@ -280,6 +307,7 @@ alter table public.books enable row level security;
 alter table public.chapters enable row level security;
 alter table public.crawl_jobs enable row level security;
 alter table public.translation_jobs enable row level security;
+alter table public.translation_chunks enable row level security;
 alter table public.app_settings enable row level security;
 alter table public.app_users enable row level security;
 alter table public.provider_models enable row level security;
@@ -303,6 +331,8 @@ drop policy if exists "Users read their translation jobs" on public.translation_
 drop policy if exists "Users queue their translation jobs" on public.translation_jobs;
 create policy "Users read their translation jobs" on public.translation_jobs for select using (exists (select 1 from public.chapters join public.books on books.id = chapters.book_id where chapters.id = translation_jobs.chapter_id and books.owner_id = auth.uid()));
 create policy "Users queue their translation jobs" on public.translation_jobs for insert with check (exists (select 1 from public.chapters join public.books on books.id = chapters.book_id where chapters.id = translation_jobs.chapter_id and books.owner_id = auth.uid()));
+drop policy if exists "Users read their translation chunks" on public.translation_chunks;
+create policy "Users read their translation chunks" on public.translation_chunks for select using (exists (select 1 from public.chapters join public.books on books.id = chapters.book_id where chapters.id = translation_chunks.chapter_id and books.owner_id = auth.uid()));
 drop policy if exists "Owners read their settings" on public.app_settings;
 create policy "Users manage their settings" on public.app_settings for all using (auth.uid() = owner_id) with check (auth.uid() = owner_id);
 drop policy if exists "Users read their own role" on public.app_users;

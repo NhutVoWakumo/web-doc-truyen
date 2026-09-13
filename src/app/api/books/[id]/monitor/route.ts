@@ -33,14 +33,16 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
     if (bookError) throw bookError;
     if (!book) return NextResponse.json({ error: "Không tìm thấy truyện." }, { status: 404 });
 
-    const [chaptersResult, jobsResult, crawlResult, usageResult, memoryResult] = await Promise.all([
+    const [chaptersResult, jobsResult, crawlResult, usageResult, memoryResult, chunkResult] = await Promise.all([
       database.from("chapters").select("id,chapter_number,title,translation_status,translation_progress,translation_error,translation_cursor").eq("book_id", id).order("chapter_number"),
       database.from("translation_jobs").select("id,chapter_id,status,attempts,next_run_at,locked_at,error_message,created_at,finished_at,chapters!inner(book_id,chapter_number,title)").eq("chapters.book_id", id).order("created_at", { ascending: false }).limit(20),
       database.from("crawl_jobs").select("id,status,kind,source,attempts,next_run_at,locked_at,error_message,created_at,finished_at").eq("book_id", id).order("created_at", { ascending: false }).limit(10),
       database.from("ai_daily_usage").select("request_count,input_chars,prompt_tokens,completion_tokens,total_tokens,token_usage_request_count").eq("owner_id", user.id).eq("usage_date", vietnamToday()).maybeSingle(),
       database.from("translation_memory_terms").select("source_term", { count: "exact", head: true }).eq("book_id", id),
+      database.from("translation_chunks").select("status,attempts,locked_at,error_message,chapters!inner(book_id)").eq("chapters.book_id", id),
     ]);
     for (const result of [chaptersResult, jobsResult, crawlResult, usageResult, memoryResult]) if (result.error) throw result.error;
+    if (chunkResult.error && !/PGRST205|translation_chunks/i.test(chunkResult.error.message)) throw chunkResult.error;
 
     const chapters = (chaptersResult.data ?? []) as ChapterRow[];
     const jobs = jobsResult.data ?? [];
@@ -54,6 +56,10 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
     const staleJobs = jobs.filter((job) => job.status === "running" && job.locked_at && now - new Date(job.locked_at).getTime() > STALE_AFTER_MS);
     const oldestQueued = queuedJobs.reduce<string | null>((oldest, job) => !oldest || new Date(job.created_at).getTime() < new Date(oldest).getTime() ? job.created_at : oldest, null);
     const chapterById = new Map(chapters.map((chapter) => [chapter.id, chapter]));
+    const chunkCounts = (chunkResult.data ?? []).reduce<Record<string, number>>((summary, chunk) => {
+      summary[chunk.status] = (summary[chunk.status] ?? 0) + 1;
+      return summary;
+    }, { queued: 0, running: 0, done: 0, failed: 0 });
     const attention = chapters
       .filter((chapter) => chapter.translation_status === "failed" || chapter.translation_status === "translating" || chapter.translation_status === "queued")
       .sort((a, b) => (a.translation_status === "failed" ? -1 : 0) - (b.translation_status === "failed" ? -1 : 0) || (a.chapter_number ?? 0) - (b.chapter_number ?? 0))
@@ -72,6 +78,7 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
       jobs: jobs.map((job) => ({ ...job, chapter: chapterById.get(job.chapter_id) ?? job.chapters })),
       crawlJobs: crawlResult.data ?? [],
       memoryTerms: memoryResult.count ?? 0,
+      chunks: chunkCounts,
       usage: usageResult.data ?? { request_count: 0, input_chars: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, token_usage_request_count: 0 },
       generatedAt: new Date().toISOString(),
     }, { headers: { "cache-control": "no-store" } });

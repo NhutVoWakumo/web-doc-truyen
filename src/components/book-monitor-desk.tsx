@@ -18,6 +18,7 @@ type Monitor = {
   jobs: Job[];
   crawlJobs: CrawlJob[];
   memoryTerms: number;
+  chunks: { queued: number; running: number; done: number; failed: number };
   usage: { request_count: number; input_chars: number; prompt_tokens: number; completion_tokens: number; total_tokens: number; token_usage_request_count: number };
   generatedAt: string;
 };
@@ -105,7 +106,7 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
       </div>
       <aside className="monitor-aside">
         <section className="monitor-frame monitor-counts"><p className="monitor-kicker">Tiến độ bộ truyện</p><h2>{formatter.format(monitor.counts.ready)} <span>đã dịch</span></h2><div className="monitor-counts__bar"><span style={{ width: `${Math.round((monitor.counts.ready / Math.max(1, Object.values(monitor.counts).reduce((sum, count) => sum + count, 0))) * 100)}%` }} /></div><dl><div><dt>Tổng chương</dt><dd>{formatter.format(Object.values(monitor.counts).reduce((sum, count) => sum + count, 0))}</dd></div><div><dt>Đang dịch</dt><dd>{formatter.format(monitor.counts.translating)}</dd></div><div><dt>Đang chờ</dt><dd>{formatter.format(monitor.counts.queued)}</dd></div><div><dt>Lỗi</dt><dd className={monitor.counts.failed ? "is-danger" : ""}>{formatter.format(monitor.counts.failed)}</dd></div></dl></section>
-        <section className="monitor-frame"><p className="monitor-kicker">AI hôm nay</p><h2>Ngân sách đã dùng</h2><dl className="monitor-metrics"><div><dt>Lượt gọi</dt><dd>{formatter.format(monitor.usage.request_count)}</dd></div><div><dt>Token provider trả về</dt><dd>{monitor.usage.token_usage_request_count ? formatter.format(monitor.usage.total_tokens) : "—"}</dd></div><div><dt>Ký tự nguồn</dt><dd>{formatter.format(monitor.usage.input_chars)}</dd></div><div><dt>Memory thuật ngữ</dt><dd>{formatter.format(monitor.memoryTerms)}</dd></div></dl><p className="monitor-help">Token chỉ hiển thị khi provider có trả usage; không suy diễn từ số ký tự.</p></section>
+        <section className="monitor-frame"><p className="monitor-kicker">AI hôm nay</p><h2>Ngân sách đã dùng</h2><dl className="monitor-metrics"><div><dt>Lượt gọi</dt><dd>{formatter.format(monitor.usage.request_count)}</dd></div><div><dt>Token provider trả về</dt><dd>{monitor.usage.token_usage_request_count ? formatter.format(monitor.usage.total_tokens) : "—"}</dd></div><div><dt>Ký tự nguồn</dt><dd>{formatter.format(monitor.usage.input_chars)}</dd></div><div><dt>Checkpoint đã khóa</dt><dd>{formatter.format(monitor.chunks.done)}</dd></div><div><dt>Checkpoint đang chạy</dt><dd>{formatter.format(monitor.chunks.running)}</dd></div><div><dt>Memory thuật ngữ</dt><dd>{formatter.format(monitor.memoryTerms)}</dd></div></dl><p className="monitor-help">Checkpoint đã khóa không bị gửi dịch lại khi Worker phục hồi. Token chỉ hiển thị khi provider có trả usage.</p></section>
         <section className="monitor-frame"><p className="monitor-kicker">Crawler</p><h2>Lần chạy gần đây</h2>{monitor.crawlJobs.length ? <ul className="monitor-crawl-list">{monitor.crawlJobs.slice(0, 4).map((job) => <li key={job.id}><span className={`monitor-dot is-${job.status}`} /><div><strong>{statusLabel(job.status)}</strong><small>{job.kind} · {relativeTime(job.created_at)}</small></div></li>)}</ul> : <p className="monitor-help">Chưa có crawler job cho bộ này.</p>}</section>
       </aside>
     </section>
