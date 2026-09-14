@@ -22,6 +22,8 @@ npm run dev
 
 - `AI_API_KEY`, `AI_BASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` và `CRON_SECRET` chỉ đặt trong Vercel Environment Variables.
 - Không biến server secret thành `NEXT_PUBLIC_*`. Model được chọn trong Settings sau khi app gọi `/models` của provider từ server.
+- Cloudflare Worker giữ `AI_API_KEY`, `CRAWL_BRIDGE_SECRET`, `SIGNUP_SECRET` và `VAULT_ENCRYPTION_KEY`. Giữ `ALLOW_SIGNUP=false` mặc định; chỉ bật tạm thời khi thật sự cần tạo account, với `SIGNUP_SECRET` ngẫu nhiên tối thiểu 32 ký tự.
+- Không lưu bridge secret hoặc service-role key trong file không được ignore. Nếu một bridge secret từng nằm ngoài secret manager, hãy rotate giá trị đó ở cả Vercel và Cloudflare trước khi tiếp tục dùng.
 - Route import yêu cầu Supabase access token và allow-list người dùng.
 - Route dịch chỉ nhận `chapterId`; model, provider URL và API key đều cố định ở server.
 - Route cron yêu cầu `Authorization: Bearer <CRON_SECRET>`.

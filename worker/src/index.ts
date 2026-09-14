@@ -5,6 +5,7 @@ interface Env {
   AI_API_KEY: string;
   VAULT_ENCRYPTION_KEY?: string;
   SIGNUP_SECRET: string;
+  ALLOW_SIGNUP?: string;
   CRAWL_BRIDGE_URL: string;
   CRAWL_BRIDGE_SECRET: string;
   AI_SAFETY_MODE?: string;
@@ -45,6 +46,10 @@ const CRAWL_EVERY_12_HOURS_CRON = "0 10,22 * * *";
 // inspects durable job heartbeats and emits work when it actually recovers a
 // stale checkpoint; it never contacts an AI provider or refreshes models.
 const TRANSLATION_STALE_REAPER_CRON = "* * * * *";
+const SIGNUP_SECRET_MIN_LENGTH = 32;
+const SIGNUP_WINDOW_MS = 15 * 60_000;
+const SIGNUP_ATTEMPT_LIMIT = 5;
+const signupAttempts = new Map<string, { count: number; startedAt: number }>();
 
 type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "backfill"; start_url: string | null; max_chapters: number; attempts: number };
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
@@ -238,6 +243,14 @@ export default worker;
 
 async function signup(request: Request, env: Env) {
   try {
+    // This reader normally has a single owner. Re-opening registration now
+    // requires an intentional Worker setting instead of leaving a permanent
+    // public route that could be brute-forced into an AI-consuming account.
+    if (env.ALLOW_SIGNUP !== "true") return json({ error: "Đăng ký hiện đang được khóa bởi chủ hệ thống." }, 403);
+    if (!env.SIGNUP_SECRET || env.SIGNUP_SECRET.length < SIGNUP_SECRET_MIN_LENGTH) {
+      return json({ error: "Secret tạo tài khoản trên server chưa đạt mức an toàn." }, 503);
+    }
+    if (!allowSignupAttempt(request)) return json({ error: "Có quá nhiều lần thử tạo tài khoản. Hãy đợi 15 phút." }, 429);
     const { email, password, secretCode } = await request.json() as { email?: string; password?: string; secretCode?: string };
     const normalizedEmail = email?.trim().toLowerCase();
     if (!normalizedEmail || !password || !secretCode) return json({ error: "Điền đủ email, mật khẩu và secret code." }, 400);
@@ -253,6 +266,22 @@ async function signup(request: Request, env: Env) {
   } catch {
     return json({ error: "Không thể tạo tài khoản." }, 400);
   }
+}
+
+function allowSignupAttempt(request: Request) {
+  // The Worker is still protected by an intentionally long signup secret.
+  // This inexpensive per-isolate throttle blocks the common same-IP guessing
+  // burst without persisting an attacker-controlled log table in Supabase.
+  const key = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const now = Date.now();
+  const previous = signupAttempts.get(key);
+  if (!previous || now - previous.startedAt >= SIGNUP_WINDOW_MS) {
+    signupAttempts.set(key, { count: 1, startedAt: now });
+    return true;
+  }
+  if (previous.count >= SIGNUP_ATTEMPT_LIMIT) return false;
+  previous.count += 1;
+  return true;
 }
 
 async function providerVault(request: Request, env: Env) {

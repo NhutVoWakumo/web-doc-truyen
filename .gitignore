@@ -34,6 +34,12 @@ yarn-error.log*
 .env*
 !.env.example
 
+# Local operational credentials and crawl output must never be staged.
+.crawl-bridge-env.txt
+piaotia-backfill.log
+screenlog.0
+supabase/.temp/
+
 # vercel
 .vercel
 
