@@ -104,11 +104,15 @@ const continuationChunkFormat = `Đúng 2 phần: dòng "${focusedMemoryFormat}"
 
 const hanzi = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 
-function validateContent(content: string, sourceText: string) {
-  if (hanzi.test(content)) throw new Error("AI còn để sót chữ Hán trong bản dịch. Checkpoint không được lưu.");
+function isTranslationTooShort(content: string, sourceText: string) {
   const sourceLength = sourceText.replace(/\s/g, "").length;
   const translationLength = content.replace(/\s/g, "").length;
-  if (sourceLength >= 250 && translationLength < sourceLength * 0.35) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Checkpoint không được lưu.");
+  return sourceLength >= 250 && translationLength < sourceLength * 0.35;
+}
+
+function validateContent(content: string, sourceText: string) {
+  if (hanzi.test(content)) throw new Error("AI còn để sót chữ Hán trong bản dịch. Checkpoint không được lưu.");
+  if (isTranslationTooShort(content, sourceText)) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Checkpoint không được lưu.");
 }
 
 function hasHanzi(value: string) { return hanzi.test(value); }
@@ -569,9 +573,23 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   if (!chapter.source_text) throw new NonRetriableError("Chương không có nội dung nguồn.");
   const sourceText = chapter.source_text;
   const cursor = Math.max(0, chapter.translation_cursor ?? 0);
-  const isRepair = Boolean(chapter.translation_raw_draft);
   const sourceChunk = nextSourceChunk(sourceText, cursor);
   if (!sourceChunk) throw new NonRetriableError("Không tìm thấy phần nội dung cần dịch.");
+  const savedRepairDraft = chapter.translation_raw_draft;
+  const savedRepairContent = savedRepairDraft ? parseStreamingTranslation(savedRepairDraft).content : "";
+  const discardedIncompleteRepair = Boolean(savedRepairDraft && isTranslationTooShort(savedRepairContent, sourceChunk));
+  const isRepair = Boolean(savedRepairDraft && !discardedIncompleteRepair);
+  const repairAttemptsUsed = discardedIncompleteRepair ? 0 : chapter.translation_repair_attempts ?? 0;
+  if (discardedIncompleteRepair) {
+    // A short draft cannot be repaired into omitted prose when the model only
+    // sees that draft. Drop this poisoned seed and translate this one durable
+    // source slice again; earlier completed chunks remain immutable.
+    await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ translation_raw_draft: null, translation_repair_attempts: 0, translation_chunk_draft: null }),
+    });
+    console.warn("Discarded incomplete translation repair seed", { jobId: job.id, chapterId: chapter.id, cursor, sourceChars: sourceChunk.length, repairChars: savedRepairContent.length });
+  }
   if (sourceText.length > limits.charsPerChapter) throw new NonRetriableError("Chương quá dài so với giới hạn an toàn; không gọi AI.");
   const durableChunk = await prepareTranslationChunk(env, chapter.id, cursor, sourceChunk);
   if (durableChunk?.status === "done" && durableChunk.translated_text) {
@@ -599,7 +617,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // This remains authoritative even if a request or Worker configuration is bad.
   const requestLimit = clampLimit(settings?.daily_request_limit, limits.requestsPerDay, 1, 500);
   const charLimit = clampLimit(settings?.daily_input_char_limit, limits.charsPerDay, 1_000, 5_000_000);
-  const budgetInput = isRepair ? chapter.translation_raw_draft!.length : sourceChunk.length;
+  const budgetInput = isRepair ? savedRepairDraft!.length + sourceChunk.length : sourceChunk.length;
   const reserved = await rpc<boolean>(env, "reserve_ai_budget", { p_owner_id: book.owner_id, p_input_chars: budgetInput, p_request_limit: requestLimit, p_char_limit: charLimit, p_chapter_limit: limits.charsPerChapter });
   if (!reserved) {
     await deferForBudget(env, job.id);
@@ -622,7 +640,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // per slice so a name introduced halfway through a chapter is not lost.
   const memory = !isRepair ? await loadTranslationMemory(env, chapter.book_id, chapter.chapter_number, sourceChunk, cursor === 0) : null;
   const chunkInstruction = isRepair
-    ? `${cursor === 0 ? firstChunkFormat : continuationChunkFormat}\n${outputLanguageGuard}\n\nBản nháp dưới đây đã dịch gần đúng nhưng còn sót chữ Hán. Viết lại nguyên vẹn, không tóm tắt, giữ đúng định dạng; chỉ thay mọi chữ Hán bằng tiếng Việt/Hán-Việt.\n\nBản nháp cần sửa:\n${chapter.translation_raw_draft}`
+    ? `${cursor === 0 ? firstChunkFormat : continuationChunkFormat}\n${outputLanguageGuard}\n\nBản nháp dưới đây đã dịch gần đúng nhưng còn sót chữ Hán. Đối chiếu lại nguyên văn để không bỏ mất câu nào; viết lại đầy đủ, không tóm tắt, giữ đúng định dạng và thay mọi chữ Hán bằng tiếng Việt/Hán-Việt.\n\nNguyên văn cần giữ đủ ý:\n${sourceChunk}\n\nBản nháp cần sửa:\n${savedRepairDraft}`
     : cursor === 0
     ? `${firstChunkFormat}\n${outputLanguageGuard}${memory?.instruction ?? ""}\n\nTiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceChunk}`
     : `${continuationChunkFormat}\n${outputLanguageGuard}${memory?.instruction ?? ""}${priorTail ? `\n\nĐoạn Việt ngay trước đó để giữ mạch văn (không lặp lại):\n${priorTail}` : ""}\n\nPhần gốc cần dịch tiếp:\n${sourceChunk}`;
@@ -662,12 +680,16 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // metadata on a continuation; an omitted MEMORY must not discard prose.
   const parsed = cursor === 0 ? checkpoint : { title: chapter.translation_title ?? "", content: checkpoint.content || raw.trim(), memories: checkpoint.memories };
   if (!parsed.content) throw new Error("AI trả thiếu nội dung bản dịch.");
+  // Never turn a truncated answer into a repair seed. Repairing only a short
+  // answer deterministically preserves the omission and wastes the next paid
+  // request; a manual retry must instead start from this source checkpoint.
+  if (isTranslationTooShort(parsed.content, sourceChunk)) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Checkpoint không được lưu.");
   const hasResidualHanzi = hasHanzi(parsed.title) || hasHanzi(parsed.content);
-  if (hasResidualHanzi && (chapter.translation_repair_attempts ?? 0) < 2) {
+  if (hasResidualHanzi && repairAttemptsUsed < 2) {
     // A provider can leave one Han character even after a repair. Preserve the
     // normal no-Hanzi guarantee with at most two bounded repairs of this one
     // checkpoint; never restart the chapter or create an unbounded paid loop.
-    const repairAttempts = (chapter.translation_repair_attempts ?? 0) + 1;
+    const repairAttempts = repairAttemptsUsed + 1;
     await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_raw_draft: raw, translation_repair_attempts: repairAttempts, translation_chunk_draft: null, translation_error: null }) });
     await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, error_message: null }) });
     console.info("Translation checkpoint queued for Hanzi repair", { jobId: job.id, chapterId: chapter.id, cursor, repairAttempts });
