@@ -47,6 +47,8 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
   const [emergencyOpen, setEmergencyOpen] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [emergencyMessage, setEmergencyMessage] = useState<string | null>(null);
+  const [batchRetrying, setBatchRetrying] = useState(false);
+  const [batchRetryMessage, setBatchRetryMessage] = useState<string | null>(null);
 
   const load = useCallback(async (activeSession: Session | null, quiet = false) => {
     if (!activeSession) return;
@@ -112,6 +114,19 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
     } finally { setRestarting(false); }
   };
 
+  const retryUnreadFailures = async () => {
+    if (!session || batchRetrying) return;
+    setBatchRetrying(true); setBatchRetryMessage(null);
+    try {
+      const response = await fetch(`/api/books/${bookId}/monitor/retry-unread`, { method: "POST", headers: headers(session), cache: "no-store" });
+      const result = await response.json() as { error?: string; message?: string; recovered?: number };
+      if (!response.ok && response.status !== 429) throw new Error(result.error ?? "Không thể retry các chương lỗi.");
+      setBatchRetryMessage(result.message ?? result.error ?? "Đã kiểm tra hàng lỗi.");
+      window.setTimeout(() => void load(session, true), 1_200);
+    } catch (reason) { setBatchRetryMessage(reason instanceof Error ? reason.message : "Không thể retry các chương lỗi."); }
+    finally { setBatchRetrying(false); }
+  };
+
   if (!supabase) return <main className="monitor-shell"><section className="monitor-empty"><WarningCircle size={28} /><h1>Supabase chưa được cấu hình</h1></section></main>;
   if (!session && !loading) return <main className="monitor-shell"><section className="monitor-empty"><WarningCircle size={28} /><h1>Đăng nhập để xem bảng trực</h1><Link href={`/books/${bookId}`} className="monitor-button">Mở trình đọc</Link></section></main>;
   if (loading && !monitor) return <main className="monitor-shell"><div className="monitor-skeleton" aria-label="Đang tải bảng theo dõi"><i /><i /><i /><i /></div></main>;
@@ -122,10 +137,11 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
   return <main className="monitor-shell">
     <header className="monitor-header">
       <div className="monitor-header__title"><Link href={`/books/${bookId}${monitor.book.last_read_number ? `/chapters/${monitor.book.last_read_number}` : ""}`} className="monitor-back"><ArrowLeft size={16} /> Quay lại đọc</Link><p className="monitor-kicker">Bảng trực · {monitor.book.source_domain}</p><h1>{monitor.book.title}</h1><p>Ảnh chụp trạng thái lúc {timeFormatter.format(new Date(monitor.generatedAt))}; tự làm mới khi màn hình đang mở.</p></div>
-      <div className="monitor-header__actions"><button className="monitor-icon-button" title="Làm mới" aria-label="Làm mới" onClick={() => void load(session)}><ArrowClockwise size={18} /></button><button className="monitor-button monitor-button--danger" disabled={restarting} onClick={() => setEmergencyOpen(true)}><WarningCircle size={17} /> Khởi động khẩn cấp</button><button className="monitor-button" disabled={waking} onClick={() => void wake()}>{waking ? "Đang gửi…" : "Đánh thức Worker"}</button></div>
+      <div className="monitor-header__actions"><button className="monitor-icon-button" title="Làm mới" aria-label="Làm mới" onClick={() => void load(session)}><ArrowClockwise size={18} /></button><button className="monitor-button" disabled={batchRetrying || (!monitor.counts.failed && !monitor.queue.stale)} onClick={() => void retryUnreadFailures()}>{batchRetrying ? "Đang xếp lại…" : "Thử lại chương lỗi"}</button><button className="monitor-button monitor-button--danger" disabled={restarting} onClick={() => setEmergencyOpen(true)}><WarningCircle size={17} /> Khởi động khẩn cấp</button><button className="monitor-button" disabled={waking} onClick={() => void wake()}>{waking ? "Đang gửi…" : "Đánh thức Worker"}</button></div>
     </header>
     {wakeMessage && <p className="monitor-notice" role="status">{wakeMessage}</p>}
     {emergencyMessage && <p className="monitor-notice" role="status">{emergencyMessage}</p>}
+    {batchRetryMessage && <p className="monitor-notice" role="status">{batchRetryMessage}</p>}
     <section className={`monitor-status ${hasIssue ? "is-issue" : ""}`}><Pulse size={19} /><div><strong>{queueLabel}</strong><span>{monitor.queue.stale ? `${monitor.queue.stale} job không có heartbeat quá 2 phút cần kiểm tra.` : monitor.queue.active ? `${monitor.queue.active} job đang tồn tại; Worker sẽ chỉ lấy một stream mỗi lượt.` : "Không có lỗi hoặc job dịch đang kẹt được ghi nhận."}</span></div>{monitor.queue.oldestQueuedAt && <small>Job chờ lâu nhất: {relativeTime(monitor.queue.oldestQueuedAt)}</small>}</section>
     <section className="monitor-board">
       <div className="monitor-main">
