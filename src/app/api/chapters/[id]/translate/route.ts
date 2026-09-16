@@ -103,6 +103,18 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       if (recoverError) throw recoverError;
       const { error: chapterRecoverError } = await database.from("chapters").update({ translation_status: "queued", translation_error: null, translation_chunk_draft: null }).in("id", recoveredChapterIds).is("translated_text", null);
       if (chapterRecoverError) throw chapterRecoverError;
+      const terminalFailedChapterIds = recoverableJobs.filter((job) => job.status === "failed").map((job) => job.chapter_id);
+      if (terminalFailedChapterIds.length) {
+        // A residual-Hanzi repair draft has already consumed its bounded
+        // repair attempts. A new explicit retry must start this *one slice*
+        // from source instead of repeatedly repairing the same poisoned draft.
+        // Completed durable chunks and the chapter cursor remain untouched.
+        const { error: resetRepairError } = await database.from("chapters")
+          .update({ translation_raw_draft: null, translation_repair_attempts: 0 })
+          .in("id", terminalFailedChapterIds)
+          .is("translated_text", null);
+        if (resetRepairError) throw resetRepairError;
+      }
     }
     const queuedOutsideWindow = translationMode === "window" ? (activeJobs ?? []).filter((job) => job.status === "queued" && !requestedIds.includes(job.chapter_id)) : [];
     if (queuedOutsideWindow.length) {

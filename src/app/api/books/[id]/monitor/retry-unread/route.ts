@@ -99,6 +99,17 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
       .in("id", chapterIds)
       .is("translated_text", null);
     if (statusError) throw statusError;
+    const previouslyFailedIds = recoverable.filter((chapter) => chapter.translation_status === "failed").map((chapter) => chapter.id);
+    if (previouslyFailedIds.length) {
+      // Failed Hanzi repairs must get a fresh translation of the unfinished
+      // source slice. Keep the cursor and completed chunks, but never feed a
+      // known-invalid raw draft back into another paid repair attempt.
+      const { error: resetRepairError } = await database.from("chapters")
+        .update({ translation_raw_draft: null, translation_repair_attempts: 0 })
+        .in("id", previouslyFailedIds)
+        .is("translated_text", null);
+      if (resetRepairError) throw resetRepairError;
+    }
 
     retries.set(cooldownKey, Date.now());
     const woke = await wakeWorker();
