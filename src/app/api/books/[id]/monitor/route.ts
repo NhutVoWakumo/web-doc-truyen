@@ -53,7 +53,11 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
     }, { idle: 0, queued: 0, translating: 0, ready: 0, failed: 0 });
     const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
     const queuedJobs = activeJobs.filter((job) => job.status === "queued");
-    const staleJobs = jobs.filter((job) => job.status === "running" && job.locked_at && now - new Date(job.locked_at).getTime() > STALE_AFTER_MS);
+    // A queued record older than the Worker heartbeat window is just as
+    // actionable as a stale running lease: it means no queue message reached
+    // the consumer. Surface both states to the recovery controls.
+    const staleJobs = jobs.filter((job) => (job.status === "running" && job.locked_at && now - new Date(job.locked_at).getTime() > STALE_AFTER_MS)
+      || (job.status === "queued" && now - new Date(job.created_at).getTime() > STALE_AFTER_MS));
     const oldestQueued = queuedJobs.reduce<string | null>((oldest, job) => !oldest || new Date(job.created_at).getTime() < new Date(oldest).getTime() ? job.created_at : oldest, null);
     const chapterById = new Map(chapters.map((chapter) => [chapter.id, chapter]));
     const chunkCounts = (chunkResult.data ?? []).reduce<Record<string, number>>((summary, chunk) => {
