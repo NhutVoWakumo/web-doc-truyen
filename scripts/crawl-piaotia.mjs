@@ -60,7 +60,9 @@ async function readDirectChapter(url) {
 
 function normalizedChapterTitle(value, expectedNumber) {
   const plain = value.replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ").trim();
-  const match = plain.match(/第\s*(\d+)\s*章\s*([^,，\n]*?)(?=\s*(?:,|，|PT文学|$))/);
+  // The visible chapter title itself may contain commas. PT文学 alone is the
+  // removable site suffix, so preserve punctuation before it.
+  const match = plain.match(/第\s*(\d+)\s*章\s*(.+?)(?:,PT文学\s*$|$)/);
   if (!match) return `Chương ${expectedNumber} chưa có tiêu đề`;
   return `第${match[1]}章${match[2]?.trim() ? ` ${match[2].trim()}` : ""}`;
 }

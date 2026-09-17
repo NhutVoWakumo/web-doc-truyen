@@ -64,15 +64,20 @@ export async function crawlChapter(rawUrl: string): Promise<CrawledChapter> {
 
 function chapterFromPiaotia(url: URL, html: string): CrawledChapter {
   const heading = clean(html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ?? "");
-  const title = heading.match(/第\s*\d+\s*章.*$/)?.[0] ?? "Chương chưa có tiêu đề";
+  const documentTitle = clean(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? "");
+  const match = [heading, documentTitle]
+    .map((value) => value.match(/第\s*(\d+)\s*章\s*(.+?)(?:,PT文学\s*$|$)/))
+    .find((value): value is RegExpMatchArray => Boolean(value));
+  if (!match) throw new Error("Piaotia không trả tiêu đề chương đáng tin cậy.");
+  const title = `第${match[1]}章${match[2]?.trim() ? ` ${match[2].trim()}` : ""}`;
   const sourceText = paragraphs(clean(html.match(/<\/table>\s*<br\s*\/?>([\s\S]*?)<\/div>\s*<!--/i)?.[1] ?? ""));
   const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
   if (!externalId || sourceText.length < 80) throw new Error("Không tìm được nội dung chương đủ tin cậy từ Piaotia.");
   const nextHref = html.match(/\bnext_page\s*=\s*["']([^"']+)/i)?.[1] ?? null;
   return {
-    novelTitle: clean(heading.slice(0, Math.max(0, heading.indexOf(title)))) || "Truyện chưa có tên",
+    novelTitle: clean((heading || documentTitle).slice(0, Math.max(0, (heading || documentTitle).indexOf(match[0])))) || "Truyện chưa có tên",
     externalId,
-    number: Number(title.match(/第\s*(\d+)\s*章/)?.[1]) || null,
+    number: Number(match[1]) || null,
     title,
     sourceUrl: url.toString(),
     sourceText,

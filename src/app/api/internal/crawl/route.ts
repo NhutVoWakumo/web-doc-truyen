@@ -49,22 +49,26 @@ function parse(html: string, url: URL): CrawledChapter | null {
 }
 
 function parsePiaotia(html: string, url: URL): CrawledChapter | null {
-  // Some Piaotia responses omit/alter the h1 while preserving the document
-  // title. The old h1-only parser still stored the body but lost the chapter
-  // number, leaving otherwise valid chapters invisible in the reader.
+  // A proxy can preserve the body while rewriting one of these metadata
+  // elements. Search h1, document title, then raw page independently;
+  // never persist a placeholder title just because a body happened to arrive.
   const heading = clean(first(html, /<h1[^>]*>([\s\S]*?)<\/h1>/i) ?? "");
   const documentTitle = clean(first(html, /<title[^>]*>([\s\S]*?)<\/title>/i) ?? "");
-  const titleSource = heading || documentTitle;
-  const chapterMatch = titleSource.match(/第\s*(\d+)\s*章\s*([^,，\n]*?)(?=\s*(?:,|，|PT文学|$))/);
+  const chapterMatch = [heading, documentTitle]
+    // A Chinese title can itself contain a comma. Only PT文学 is portal
+    // metadata; do not cut prose title at its first punctuation mark.
+    .map((value) => value.match(/第\s*(\d+)\s*章\s*(.+?)(?:,PT文学\s*$|$)/))
+    .find((match): match is RegExpMatchArray => Boolean(match));
+  const titleSource = chapterMatch ? [heading, documentTitle].find((value) => value.includes(chapterMatch[0])) ?? documentTitle : "";
   const number = chapterMatch ? Number(chapterMatch[1]) : null;
-  const title = chapterMatch ? `第${number}章${chapterMatch[2] ? ` ${chapterMatch[2].trim()}` : ""}` : "Chương chưa có tiêu đề";
+  const title = chapterMatch ? `第${number}章${chapterMatch[2] ? ` ${chapterMatch[2].trim()}` : ""}` : "";
   const novelTitle = clean(titleSource.slice(0, chapterMatch?.index ?? 0).replace(/[\s,，]+$/, "")) || "Truyện chưa có tên";
   // Piaotia puts the chapter body directly after its final advertising table,
   // rather than in a semantic content container.
   const sourceText = clean(first(html, /<\/table>\s*<br\s*\/?>([\s\S]*?)<\/div>\s*<!--/i) ?? "");
   const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
   const nextHref = first(html, /\bnext_page\s*=\s*["']([^"']+)/i) ?? first(html, /<a[^>]+href=["']([^"']+)["'][^>]*>\s*下一章\s*<\/a>/i);
-  if (!externalId || sourceText.length < 80) return null;
+  if (!externalId || !title || sourceText.length < 80) return null;
   return { externalId, number, title, novelTitle, sourceUrl: url.toString(), sourceText, nextUrl: nextHref ? new URL(nextHref, url).toString() : null };
 }
 
