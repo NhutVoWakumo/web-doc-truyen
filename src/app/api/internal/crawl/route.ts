@@ -32,8 +32,15 @@ async function fetchHtml(input: string, headers: Record<string, string> = {}) {
   catch { return ""; }
   if (!response.ok) return "";
   const bytes = await response.arrayBuffer();
+  const declaredContentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   const charset = new TextDecoder("windows-1252").decode(bytes).match(/charset\s*=\s*["']?([\w-]+)/i)?.[1]?.toLowerCase();
-  const encoding = charset === "gb2312" || charset === "gbk" ? "gb18030" : charset === "big5" ? "big5" : "utf-8";
+  // Jina returns UTF-8 HTML but faithfully preserves Piaotia's old gb2312
+  // meta tag. Trust the transport charset for the proxy response; otherwise
+  // we decode its valid HTML into mojibake and lose both the title and body.
+  const isJinaFallback = new URL(response.url).hostname === "r.jina.ai";
+  const encoding = isJinaFallback || /charset=utf-?8/.test(declaredContentType)
+    ? "utf-8"
+    : charset === "gb2312" || charset === "gbk" ? "gb18030" : charset === "big5" ? "big5" : "utf-8";
   try { return new TextDecoder(encoding).decode(bytes); } catch { return new TextDecoder().decode(bytes); }
 }
 
