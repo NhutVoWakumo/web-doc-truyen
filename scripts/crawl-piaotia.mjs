@@ -22,7 +22,7 @@ for (let number = firstChapter; number < firstChapter + count; number += 1) {
   const url = chapterUrl(index, number);
   let markdown = await readText(`https://r.jina.ai/http://${new URL(url).host}${new URL(url).pathname}`);
   let title = normalizedChapterTitle(markdown.match(/^Title:\s*(.+)$/m)?.[1] ?? "", number);
-  let sourceText = clean(markdown.split(/^Markdown Content:\s*$/m)[1] ?? markdown);
+  let sourceText = piaotiaBody(markdown.split(/^Markdown Content:\s*$/m)[1] ?? markdown);
   // Jina occasionally returns a perfectly usable body but omits its Title
   // header. Never persist that transient omission as the chapter title.
   if (!hasUsableChapterTitle(title) || sourceText.length < 80) {
@@ -53,7 +53,7 @@ async function readDirectChapter(url) {
   const heading = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ?? "";
   const documentTitle = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? "";
   return {
-    sourceText: clean(body.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " ")),
+    sourceText: piaotiaBody(body),
     title: normalizedChapterTitle(heading || documentTitle, Number(new URL(url).pathname.match(/\/(\d+)\.html$/)?.[1] ?? 0)),
   };
 }
@@ -81,6 +81,17 @@ function chapterUrl(index, number) {
 
 function clean(value) {
   return value.replace(/\r/g, "").split(/\n{2,}/).map((part) => part.trim()).filter((part) => part && !/^!\[Image \d+: Image\]/.test(part)).join("\n\n");
+}
+
+function piaotiaBody(markup) {
+  const boundary = /(?:[（(]\s*(?:快捷键|快换键)|(?:^|\n)\s*上一章(?:\s|\||$))/m;
+  const index = markup.search(boundary);
+  return clean(index >= 0 ? markup.slice(0, index) : markup)
+    .replace(/<br\s*\/?\s*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;|&#160;/gi, " ")
+    .replace(/[ \t]+/g, " ")
+    .trim();
 }
 
 async function writeToSupabase(chapters) {

@@ -70,7 +70,7 @@ function chapterFromPiaotia(url: URL, html: string): CrawledChapter {
     .find((value): value is RegExpMatchArray => Boolean(value));
   if (!match) throw new Error("Piaotia không trả tiêu đề chương đáng tin cậy.");
   const title = `第${match[1]}章${match[2]?.trim() ? ` ${match[2].trim()}` : ""}`;
-  const sourceText = paragraphs(clean(html.match(/<\/table>\s*<br\s*\/?>([\s\S]*?)<\/div>\s*<!--/i)?.[1] ?? ""));
+  const sourceText = paragraphs(piaotiaBody(html.match(/<\/table>\s*<br\s*\/?>([\s\S]*?)<\/div>\s*<!--/i)?.[1] ?? ""));
   const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
   if (!externalId || sourceText.length < 80) throw new Error("Không tìm được nội dung chương đủ tin cậy từ Piaotia.");
   const nextHref = html.match(/\bnext_page\s*=\s*["']([^"']+)/i)?.[1] ?? null;
@@ -162,4 +162,11 @@ function paragraphs(text: string) {
 
 function clean(value: string) {
   return value.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function piaotiaBody(markup: string) {
+  const boundary = /(?:[（(]\s*(?:快捷键|快换键)|(?:^|<br\s*\/?>(?:\s|&nbsp;|&#160;)*)上一章(?:\s|<|\|))/i;
+  const index = markup.search(boundary);
+  const proseMarkup = index >= 0 ? markup.slice(0, index) : markup;
+  return clean(proseMarkup.replace(/<br\s*\/?\s*>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/&nbsp;|&#160;/gi, " "));
 }

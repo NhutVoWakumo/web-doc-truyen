@@ -65,7 +65,7 @@ function parsePiaotia(html: string, url: URL): CrawledChapter | null {
   const novelTitle = clean(titleSource.slice(0, chapterMatch?.index ?? 0).replace(/[\s,，]+$/, "")) || "Truyện chưa có tên";
   // Piaotia puts the chapter body directly after its final advertising table,
   // rather than in a semantic content container.
-  const sourceText = clean(first(html, /<\/table>\s*<br\s*\/?>([\s\S]*?)<\/div>\s*<!--/i) ?? "");
+  const sourceText = piaotiaBody(first(html, /<\/table>\s*<br\s*\/?>([\s\S]*?)<\/div>\s*<!--/i) ?? "");
   const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
   const nextHref = first(html, /\bnext_page\s*=\s*["']([^"']+)/i) ?? first(html, /<a[^>]+href=["']([^"']+)["'][^>]*>\s*下一章\s*<\/a>/i);
   if (!externalId || !title || sourceText.length < 80) return null;
@@ -80,3 +80,12 @@ function isSupportedSource(url: URL) {
 }
 function first(value: string, expression: RegExp) { return value.match(expression)?.[1] ?? null; }
 function clean(value: string) { return value.replace(/<[^>]+>/g, "\n").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/[ \t]+/g, " ").replace(/\n\s*\n+/g, "\n\n").trim(); }
+
+// Piaotia appends its keyboard-navigation/book-shelf controls inside the same
+// container as the prose. Stop at that stable boundary before stripping HTML;
+// otherwise those controls become ordinary paragraphs and get sent to AI.
+function piaotiaBody(markup: string) {
+  const boundary = /(?:[（(]\s*(?:快捷键|快换键)|(?:^|<br\s*\/?>(?:\s|&nbsp;|&#160;)*)上一章(?:\s|<|\|))/i;
+  const index = markup.search(boundary);
+  return clean(index >= 0 ? markup.slice(0, index) : markup);
+}
