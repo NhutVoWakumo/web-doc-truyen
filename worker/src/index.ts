@@ -97,13 +97,13 @@ function safetyLimits(env: Env): SafetyLimits {
 const xianxiaPrompt = `Bạn dịch tiểu thuyết huyền huyễn/tu tiên Trung Quốc sang tiếng Việt như bản truyện đã biên tập.
 Dịch đủ mọi câu, đoạn, thoại, tên riêng và chi tiết; không tóm tắt hay thêm bớt. Không để sót bất kỳ chữ Hán nào.
 Văn tự nhiên, sắc sảo, đúng vai vế; dùng Hán-Việt nhất quán và không đảo thứ tự từ ghép: 神尸 = Thần Thi, 无头神尸 = Vô Đầu Thần Thi, 尸神 = Thi Thần, 剑魂 = Kiếm Hồn, 神尊 = Thần Tôn, 魔宗 = Ma Tông, 丹田 = Đan Điền.
-Tên người, gia tộc/tông môn, địa danh, cảnh giới, công pháp/chiêu thức và pháp bảo là thực thể cố định. Khi đã có Canon, phải dùng chính xác từng chữ và đúng thứ tự của Canon ở mọi lần xuất hiện; không tự đổi biến thể, đảo từ hay Việt hoá khác đi.
+Tên người, gia tộc/tông môn, địa danh, cảnh giới, công pháp/chiêu thức và pháp bảo là thực thể cố định. Khi đã có Canon, phải dùng chính xác từng chữ và đúng thứ tự của Canon ở mọi lần xuất hiện; không tự đổi biến thể, đảo từ hay Việt hoá khác đi. Canon là quy tắc tuyệt đối: nếu nguyên văn khớp một dòng Canon thì phải chép đúng vế Việt của dòng đó, không được tự dịch lại. Khi nhiều dòng cùng khớp, ưu tiên dòng nguồn dài nhất (tên đầy đủ), không ghép hay thay bằng từ ngắn hơn.
 Không dùng Markdown, JSON, lời dẫn hoặc giải thích.`;
 
 const outputLanguageGuard = `Trước khi gửi từng phần, tự rà soát đầu ra: chỉ xuất tiếng Việt tự nhiên. Tuyệt đối không chép lại bất kỳ chữ Hán nào, kể cả tên người, địa danh, công pháp, câu thoại, chú thích hay trích dẫn. Hãy chuyển tên riêng sang Hán-Việt; nếu không chắc, vẫn phải phiên âm Hán-Việt thay vì để nguyên chữ Hán.`;
 
-const memoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"person"}] (tối đa 2; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Chỉ lưu thực thể/canon dài hạn: ưu tiên tên người, gia tộc/tông môn, công pháp/chiêu thức, pháp bảo, địa danh và cảnh giới; không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có ghi []).`;
-const focusedMemoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"artifact"}] (tối đa 2; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Nếu đoạn có pháp bảo, binh khí, công pháp, chiêu thức, tông môn/gia tộc hoặc tên riêng chưa nằm trong Canon, bắt buộc chọn tối đa 2 thực thể quan trọng nhất để ghi MEMORY; ưu tiên artifact/technique trước term. Không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có thực thể mới ghi []).`;
+const memoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"person"}] (tối đa 3; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Chỉ lưu thực thể/canon dài hạn: ưu tiên tên người, gia tộc/tông môn, công pháp/chiêu thức, pháp bảo, địa danh và cảnh giới; không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có ghi []).`;
+const focusedMemoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"artifact"}] (tối đa 3; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Nếu đoạn có pháp bảo, binh khí, công pháp, chiêu thức, tông môn/gia tộc hoặc tên riêng chưa nằm trong Canon, bắt buộc chọn tối đa 3 thực thể quan trọng nhất để ghi MEMORY; ưu tiên artifact/technique trước term. Không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có thực thể mới ghi []).`;
 const firstChunkFormat = `Đúng 3 phần: "TITLE: <tiêu đề Việt>", dòng "${focusedMemoryFormat}", một dòng trống rồi nội dung. MEMORY là metadata nội bộ duy nhất được phép có chữ Hán; không lặp lại trong nội dung.`;
 const continuationChunkFormat = `Đúng 2 phần: dòng "${focusedMemoryFormat}", một dòng trống rồi phần nội dung dịch nối tiếp. Không TITLE, không lặp lại phần trước.`;
 
@@ -159,7 +159,7 @@ function parseMemoryCandidates(value: string | undefined): TranslationMemoryCand
       const translation = "translation" in row && typeof row.translation === "string" ? row.translation.trim() : "";
       const kind = "kind" in row && typeof row.kind === "string" ? row.kind : "term";
       return source && translation && isTranslationMemoryKind(kind) ? [{ source, translation, kind }] : [];
-    }).slice(0, 2);
+    }).slice(0, 3);
   } catch {
     return [];
   }
@@ -676,7 +676,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
   // checkpoint comfortably below that runtime ceiling; this remains genuine
   // SSE streaming, just in durable sub-chapter slices.
-  const ai = await openTranslationStream(providers, { temperature: 0.2, max_completion_tokens: 560, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
+  const ai = await openTranslationStream(providers, { temperature: 0.05, max_completion_tokens: 560, stream: true, messages: [{ role: "system", content: xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
   const streamed = await readOpenAIStream(ai, async (partial) => {
     // Continuation checkpoints use the same MEMORY header as the first one.
     // Parse every partial before publishing it, otherwise that internal header
@@ -860,18 +860,24 @@ async function loadTranslationMemory(env: Env, bookId: string, chapterNumber: nu
     const legacy = await rest<Array<Omit<TranslationMemoryTerm, "kind">>>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,seen_count&order=locked.desc,seen_count.desc,last_used_at.desc&limit=120`);
     terms = legacy.map((term) => ({ ...term, kind: "term" }));
   }
+  const kindRank: Record<TranslationMemoryKind, number> = { person: 0, faction: 1, technique: 2, artifact: 3, realm: 4, place: 5, term: 6 };
   const candidateTerms = terms.filter((term) => (
     sourceChunk.includes(term.source_term)
     // Legacy rows predate entity kinds. Do not inject tiny unlocked generic
     // compounds such as 祭阵 as if they were permanent character or technique
     // names; a deliberately locked two-character canon remains respected.
     && (term.kind !== "term" || term.source_term.length >= 3 || term.locked)
- ));
+  )).sort((left, right) => (
+    Number(right.locked) - Number(left.locked)
+    || right.source_term.length - left.source_term.length
+    || kindRank[left.kind] - kindRank[right.kind]
+    || right.seen_count - left.seen_count
+  ));
   const matchedTerms: TranslationMemoryTerm[] = [];
   let termChars = 0;
   for (const term of candidateTerms) {
     const lineLength = term.source_term.length + term.translated_term.length + 5;
-    if (matchedTerms.length >= 10 || termChars + lineLength > 310) break;
+    if (matchedTerms.length >= 18 || termChars + lineLength > 650) break;
     matchedTerms.push(term);
     termChars += lineLength;
   }
