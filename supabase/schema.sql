@@ -532,9 +532,10 @@ $$;
 revoke all on function public.record_ai_token_usage(uuid, integer, integer, integer) from public, anon, authenticated;
 grant execute on function public.record_ai_token_usage(uuid, integer, integer, integer) to service_role;
 
--- Cache hygiene: ephemeral candidates expire after 45 days; even a long-lived
--- book can retain no more than 120 non-locked terms. Locked future canon terms
--- are deliberately never removed by this cleanup.
+-- Cache hygiene: ephemeral candidates expire after 45 days; a long serial
+-- needs room for characters who disappear for dozens of chapters, so retain a
+-- compact 600-term working glossary. Locked future canon terms are never
+-- removed by this cleanup.
 create or replace function public.prune_translation_memory(p_book_id uuid)
 returns void language plpgsql security definer set search_path = public as $$
 begin
@@ -549,7 +550,7 @@ begin
     order by
       case kind when 'term' then 1 else 0 end asc,
       last_used_at asc
-    limit greatest((select count(*) from public.translation_memory_terms where book_id = p_book_id) - 120, 0)
+    limit greatest((select count(*) from public.translation_memory_terms where book_id = p_book_id) - 600, 0)
   );
 end;
 $$;
@@ -560,6 +561,9 @@ create or replace function public.touch_translation_memory(p_book_id uuid, p_ter
 returns void language sql security definer set search_path = public as $$
   update public.translation_memory_terms
   set seen_count = seen_count + 1,
+      -- A recurring named entity has now demonstrated it is stable canon. Do
+      -- not lock one-off terms: they remain an expiring cache entry instead.
+      locked = locked or (kind <> 'term' and seen_count + 1 >= 4),
       last_used_at = now(),
       expires_at = now() + interval '45 days'
   where book_id = p_book_id and source_term = any(p_terms);

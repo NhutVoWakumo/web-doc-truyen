@@ -103,7 +103,7 @@ Không dùng Markdown, JSON, lời dẫn hoặc giải thích.`;
 const outputLanguageGuard = `Trước khi gửi từng phần, tự rà soát đầu ra: chỉ xuất tiếng Việt tự nhiên. Tuyệt đối không chép lại bất kỳ chữ Hán nào, kể cả tên người, địa danh, công pháp, câu thoại, chú thích hay trích dẫn. Hãy chuyển tên riêng sang Hán-Việt; nếu không chắc, vẫn phải phiên âm Hán-Việt thay vì để nguyên chữ Hán.`;
 
 const memoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"person"}] (tối đa 3; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Chỉ lưu thực thể/canon dài hạn: ưu tiên tên người, gia tộc/tông môn, công pháp/chiêu thức, pháp bảo, địa danh và cảnh giới; không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có ghi []).`;
-const focusedMemoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"artifact"}] (tối đa 3; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Nếu đoạn có pháp bảo, binh khí, công pháp, chiêu thức, tông môn/gia tộc hoặc tên riêng chưa nằm trong Canon, bắt buộc chọn tối đa 3 thực thể quan trọng nhất để ghi MEMORY; ưu tiên artifact/technique trước term. Không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có thực thể mới ghi []).`;
+const focusedMemoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"artifact"}] (tối đa 5; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Nếu đoạn có nhân vật, pháp bảo, binh khí, công pháp, chiêu thức, tông môn/gia tộc, địa danh hoặc cảnh giới chưa nằm trong Canon, bắt buộc ghi các thực thể mới quan trọng nhất vào MEMORY — đặc biệt không bỏ sót tên nhân vật mới. Ưu tiên person, artifact và technique trước term. Không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có thực thể mới ghi []).`;
 const firstChunkFormat = `Đúng 3 phần: "TITLE: <tiêu đề Việt>", dòng "${focusedMemoryFormat}", một dòng trống rồi nội dung. MEMORY là metadata nội bộ duy nhất được phép có chữ Hán; không lặp lại trong nội dung.`;
 const continuationChunkFormat = `Đúng 2 phần: dòng "${focusedMemoryFormat}", một dòng trống rồi phần nội dung dịch nối tiếp. Không TITLE, không lặp lại phần trước.`;
 
@@ -851,13 +851,16 @@ function nextSourceChunk(source: string, cursor: number) {
 async function loadTranslationMemory(env: Env, bookId: string, chapterNumber: number | null, sourceChunk: string, includePreviousTail: boolean) {
   let terms: TranslationMemoryTerm[];
   try {
-    terms = await rest<TranslationMemoryTerm[]>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,kind,seen_count&order=locked.desc,kind.asc,seen_count.desc,last_used_at.desc&limit=120`);
+    // This is deliberately much larger than the prompt budget below. A long
+    // serial introduces and retires people constantly; we need the complete
+    // compact glossary available before filtering it against this checkpoint.
+    terms = await rest<TranslationMemoryTerm[]>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,kind,seen_count&order=locked.desc,kind.asc,seen_count.desc,last_used_at.desc&limit=600`);
   } catch (error) {
     // Deploys and SQL migration are independent. A brief old-schema window
     // must not block a paid translation job; it simply uses legacy terms until
     // the migration has completed.
     console.warn("Translation memory kind unavailable; using legacy terms", error instanceof Error ? error.message : "unknown error");
-    const legacy = await rest<Array<Omit<TranslationMemoryTerm, "kind">>>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,seen_count&order=locked.desc,seen_count.desc,last_used_at.desc&limit=120`);
+    const legacy = await rest<Array<Omit<TranslationMemoryTerm, "kind">>>(env, `/rest/v1/translation_memory_terms?book_id=eq.${bookId}&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=source_term,translated_term,locked,seen_count&order=locked.desc,seen_count.desc,last_used_at.desc&limit=600`);
     terms = legacy.map((term) => ({ ...term, kind: "term" }));
   }
   const kindRank: Record<TranslationMemoryKind, number> = { person: 0, faction: 1, technique: 2, artifact: 3, realm: 4, place: 5, term: 6 };
