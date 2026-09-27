@@ -146,8 +146,15 @@ function applyResidualHanziFixes(title: string, content: string, spans: ReturnTy
   let fixedContent = content;
   for (const [index, span] of spans.entries()) {
     const replacement = (replacements[index] as string).trim();
-    fixedTitle = fixedTitle.replaceAll(span.source, replacement);
-    fixedContent = fixedContent.replaceAll(span.source, replacement);
+    const replaceWithSpacing = (value: string) => value.replaceAll(span.source, (_match, offset: number, whole: string) => {
+      const before = whole[offset - 1] ?? "";
+      const after = whole[offset + span.source.length] ?? "";
+      const leftSpace = /\p{Script=Latin}/u.test(before) && /\p{Script=Latin}/u.test(replacement[0] ?? "") ? " " : "";
+      const rightSpace = /\p{Script=Latin}/u.test(after) && /\p{Script=Latin}/u.test(replacement.at(-1) ?? "") ? " " : "";
+      return `${leftSpace}${replacement}${rightSpace}`;
+    });
+    fixedTitle = replaceWithSpacing(fixedTitle);
+    fixedContent = replaceWithSpacing(fixedContent);
   }
   if (hasHanzi(fixedTitle) || hasHanzi(fixedContent)) throw new Error("Bản vá vẫn còn chữ Hán. Checkpoint được giữ để thử lại thủ công.");
   return { title: fixedTitle, content: fixedContent };
