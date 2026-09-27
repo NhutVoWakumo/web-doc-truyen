@@ -18,6 +18,7 @@ export type ChapterSummary = {
 export type ChapterDetail = ChapterSummary & {
   source_text: string | null;
   translated_text: string | null;
+  fetched_at?: number;
   translation_draft?: string | null;
   translation_chunk_draft?: string | null;
   translation_title?: string | null;

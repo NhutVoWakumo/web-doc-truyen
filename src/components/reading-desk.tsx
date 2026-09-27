@@ -267,7 +267,12 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       && cached.translation_status === chapter.translation_status
       && cached.translation_progress === chapter.translation_progress
       && cached.translation_error === chapter.translation_error;
-    if (cacheMatches && !force) {
+    // Finished chapters rarely change, but a corrected translation must not
+    // remain stale forever in localStorage. Revalidate at most once per day
+    // while continuing to show the cached text without a loading flash.
+    const staleReadyCache = chapter.translation_status === "ready"
+      && (!cached?.fetched_at || Date.now() - cached.fetched_at > 24 * 60 * 60_000);
+    if (cacheMatches && !force && !staleReadyCache) {
       if (display && chapterIdRef.current === chapter.id) {
         setDetail(cached);
         setContentLoading(false);
@@ -297,7 +302,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
 
     if (display && chapterIdRef.current === chapter.id) {
       setDetail(cached ?? null);
-      setContentLoading(true);
+      setContentLoading(!cached);
     }
     const includeSource = chapter.translation_status !== "ready" && !fromRealtime;
     const response = includeSource
@@ -314,6 +319,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     const next = {
       ...cached,
       ...(data as unknown as ChapterDetail),
+      fetched_at: Date.now(),
       source_text: includeSource ? (data as unknown as ChapterDetail).source_text ?? cached?.source_text ?? null : cached?.source_text ?? null,
     } as ChapterDetail;
     rememberChapterDetail(session.user.id, next);
