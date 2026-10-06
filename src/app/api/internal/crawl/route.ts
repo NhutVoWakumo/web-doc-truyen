@@ -1,38 +1,118 @@
 import { NextRequest, NextResponse } from "next/server";
+import { load } from "cheerio";
 
 type CrawledChapter = { externalId: string; number: number | null; title: string; novelTitle: string; sourceUrl: string; sourceText: string; nextUrl: string | null };
+type CrawlAttempt = { source: string; stage: "fetch" | "parse"; host: string; path: string; status?: number; durationMs: number; responseBytes?: number; contentType?: string; error?: string };
+class CrawlBridgeError extends Error {
+  constructor(message: string, readonly attempts: CrawlAttempt[]) { super(message); }
+}
 const XSW_HOSTS = new Set(["m.xsw.tw", "www.xsw.tw"]);
 const PIAOTIA_HOSTS = new Set(["www.piaotia.com", "piaotia.com"]);
+const BACKUP_HOST = "www.85novel.com";
+const BACKUP_INDEX_URL = `https://${BACKUP_HOST}/book/2500946.html`;
 
 export async function GET(request: NextRequest) {
   const secret = process.env.CRAWL_BRIDGE_SECRET;
   if (!secret || request.headers.get("x-crawl-bridge-secret") !== secret) return NextResponse.json({ error: "Not found" }, { status: 404 });
   try {
+    const backupRequest = request.nextUrl.searchParams.get("backup");
+    if (backupRequest === "hongmeng") {
+      const latest = request.nextUrl.searchParams.get("latest") === "1";
+      const number = Number(request.nextUrl.searchParams.get("number"));
+      if (!latest && (!Number.isInteger(number) || number < 1)) return NextResponse.json({ error: "Số chương backup không hợp lệ." }, { status: 400 });
+      return NextResponse.json(await lookup85Novel(latest ? null : number), { headers: { "cache-control": "no-store" } });
+    }
+    if (request.nextUrl.searchParams.get("sourceLatest") === "piaotia") {
+      return NextResponse.json(await lookupPiaotiaLatest(), { headers: { "cache-control": "no-store" } });
+    }
     const sourceUrl = new URL(request.nextUrl.searchParams.get("url") ?? "");
     if (!isSupportedSource(sourceUrl)) return NextResponse.json({ error: "Nguồn không được hỗ trợ." }, { status: 400 });
-    return NextResponse.json(await crawl(sourceUrl), { headers: { "cache-control": "no-store" } });
+    const expectedNumberValue = Number(request.nextUrl.searchParams.get("expectedNumber"));
+    const expectedNumber = Number.isInteger(expectedNumberValue) && expectedNumberValue > 0 ? expectedNumberValue : null;
+    return NextResponse.json(await crawl(sourceUrl, expectedNumber), { headers: { "cache-control": "no-store" } });
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : "Nguồn không thể truy cập." }, { status: 502 });
+    const message = error instanceof Error ? error.message : "Lỗi không xác định khi crawl nguồn.";
+    const attempts = error instanceof CrawlBridgeError ? error.attempts : [];
+    console.error("Chapter crawl failed", { error: message, attempts });
+    const status = attempts.some(isTransientAttempt) ? 502 : 422;
+    return NextResponse.json({ error: message, diagnostics: attempts }, { status, headers: { "cache-control": "no-store" } });
   }
 }
 
-async function crawl(url: URL): Promise<CrawledChapter> {
-  const directHtml = await fetchHtml(url.toString());
-  const direct = parse(directHtml, url);
-  if (direct) return direct;
-  const fallbackHtml = await fetchHtml(`https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`, { "x-return-format": "html" });
-  const fallback = parse(fallbackHtml, url);
-  if (!fallback) throw new Error(`Không đọc được nội dung hoặc liên kết chương từ nguồn (direct=${directHtml.length}, fallback=${fallbackHtml.length}).`);
-  return fallback;
+async function crawl(url: URL, expectedNumber: number | null): Promise<CrawledChapter> {
+  let backupMetadata: { latestNumber: number; chapterUrl?: string; title?: string } | null = null;
+  if (url.hostname === BACKUP_HOST) {
+    if (expectedNumber == null) throw new CrawlBridgeError("Cần số chương dự kiến để xác nhận chương nguồn backup.", []);
+    const resolved = await lookup85Novel(expectedNumber);
+    if (!resolved.chapterUrl || new URL(resolved.chapterUrl).pathname !== url.pathname) {
+      throw new CrawlBridgeError(`Mục lục 85novel không xác nhận URL này là chương ${expectedNumber}.`, []);
+    }
+    backupMetadata = { latestNumber: resolved.latestNumber, chapterUrl: resolved.chapterUrl, title: resolved.title };
+  }
+  const attempts: CrawlAttempt[] = [];
+  const direct = await fetchHtml(url.toString(), "direct", {}, attempts);
+  if (direct.html) {
+    const chapter = parse(direct.html, url, backupMetadata);
+    if (chapter) return with85Next(chapter);
+    attempts.push(parseFailure("direct", url, direct));
+  }
+
+  const proxyUrl = `https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`;
+  const proxy = await fetchHtml(proxyUrl, "reader-proxy", { "x-return-format": "html" }, attempts);
+  if (proxy.html) {
+    const chapter = parse(proxy.html, url, backupMetadata);
+    if (chapter) return with85Next(chapter);
+    attempts.push(parseFailure("reader-proxy", url, proxy));
+  }
+
+  const summary = attempts.map((attempt) => `${attempt.source}/${attempt.stage}: ${attempt.error ?? `HTTP ${attempt.status ?? "?"}, ${attempt.responseBytes ?? 0} bytes`}`).join("; ");
+  throw new CrawlBridgeError(`Không lấy được chương ${url.pathname}. ${summary}`, attempts);
 }
 
-async function fetchHtml(input: string, headers: Record<string, string> = {}) {
+async function with85Next(chapter: CrawledChapter) {
+  if (!chapter.sourceUrl.includes(BACKUP_HOST) || chapter.number == null) return chapter;
+  const next = await lookup85Novel(chapter.number + 1);
+  const nextUrl = "chapterUrl" in next && typeof next.chapterUrl === "string" ? next.chapterUrl : null;
+  return { ...chapter, nextUrl };
+}
+
+async function fetchHtml(input: string, source: string, headers: Record<string, string>, attempts: CrawlAttempt[]) {
+  const requestedUrl = new URL(input);
+  const attempt: CrawlAttempt = { source, stage: "fetch", host: requestedUrl.hostname, path: requestedUrl.pathname, durationMs: 0 };
+  const startedAt = Date.now();
   let response: Response;
-  try { response = await fetch(input, { headers: { accept: "text/html", "user-agent": "TangThuCac/1.0 personal reader", ...headers }, cache: "no-store" }); }
-  catch { return ""; }
-  if (!response.ok) return "";
-  const bytes = await response.arrayBuffer();
-  const declaredContentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  try {
+    response = await fetch(input, { headers: { accept: "text/html", "user-agent": "TangThuCac/1.0 personal reader", ...headers }, cache: "no-store", signal: AbortSignal.timeout(12_000) });
+  } catch (error) {
+    attempt.durationMs = Date.now() - startedAt;
+    attempt.error = safeError(error);
+    attempts.push(attempt);
+    return { html: "", attempt };
+  }
+  attempt.status = response.status;
+  attempt.contentType = response.headers.get("content-type")?.split(";")[0] ?? undefined;
+  if (!response.ok) {
+    attempt.durationMs = Date.now() - startedAt;
+    attempt.error = `HTTP ${response.status}`;
+    attempts.push(attempt);
+    return { html: "", attempt };
+  }
+  let bytes: ArrayBuffer;
+  try { bytes = await response.arrayBuffer(); }
+  catch (error) {
+    attempt.durationMs = Date.now() - startedAt;
+    attempt.error = `Không đọc được response body: ${safeError(error)}`;
+    attempts.push(attempt);
+    return { html: "", attempt };
+  }
+  attempt.responseBytes = bytes.byteLength;
+  attempt.durationMs = Date.now() - startedAt;
+  if (!bytes.byteLength) {
+    attempt.error = "Phản hồi rỗng";
+    attempts.push(attempt);
+    return { html: "", attempt };
+  }
+  const declaredContentType = attempt.contentType?.toLowerCase() ?? "";
   const charset = new TextDecoder("windows-1252").decode(bytes).match(/charset\s*=\s*["']?([\w-]+)/i)?.[1]?.toLowerCase();
   // Jina returns UTF-8 HTML but faithfully preserves Piaotia's old gb2312
   // meta tag. Trust the transport charset for the proxy response; otherwise
@@ -41,11 +121,33 @@ async function fetchHtml(input: string, headers: Record<string, string> = {}) {
   const encoding = isJinaFallback || /charset=utf-?8/.test(declaredContentType)
     ? "utf-8"
     : charset === "gb2312" || charset === "gbk" ? "gb18030" : charset === "big5" ? "big5" : "utf-8";
-  try { return new TextDecoder(encoding).decode(bytes); } catch { return new TextDecoder().decode(bytes); }
+  try { return { html: new TextDecoder(encoding).decode(bytes), attempt }; }
+  catch (error) {
+    attempt.error = `Không giải mã được charset ${encoding}: ${safeError(error)}`;
+    attempts.push(attempt);
+    return { html: "", attempt };
+  }
 }
 
-function parse(html: string, url: URL): CrawledChapter | null {
+function parseFailure(source: string, url: URL, result: { html: string; attempt: CrawlAttempt }): CrawlAttempt {
+  const text = clean(result.html);
+  let error = "Không nhận dạng được trang chương";
+  if (url.hostname === BACKUP_HOST) error = "Mục lục xác nhận đúng chương nhưng không trích được body đủ 500 ký tự; có thể DOM nguồn đã đổi";
+  else if (/captcha|verify you are human|security verification/i.test(text)) error = "Nguồn trả trang xác minh bot thay vì chương";
+  else if (text.length < 120) error = `HTML quá ngắn (${text.length} ký tự)`;
+  else if (!/第\s*\d+\s*章/.test(text)) error = "Thiếu tiêu đề/số chương";
+  else error = "Có tiêu đề nhưng không tìm được nội dung chương đủ dài (tối thiểu 80 ký tự)";
+  return { source, stage: "parse", host: url.hostname, path: url.pathname, status: result.attempt.status, durationMs: result.attempt.durationMs, responseBytes: result.attempt.responseBytes, contentType: result.attempt.contentType, error };
+}
+
+function safeError(error: unknown) {
+  const message = error instanceof Error ? error.message : "Lỗi kết nối không xác định";
+  return message.replace(/https?:\/\/[^\s"']+/gi, "[url]").replace(/[\r\n]+/g, " ").slice(0, 180);
+}
+
+function parse(html: string, url: URL, backupMetadata: { latestNumber: number; chapterUrl?: string; title?: string } | null = null): CrawledChapter | null {
   if (PIAOTIA_HOSTS.has(url.hostname)) return parsePiaotia(html, url);
+  if (url.hostname === BACKUP_HOST) return parse85Novel(html, url, backupMetadata);
   const documentTitle = clean(first(html, /<title[^>]*>([\s\S]*?)<\/title>/i) ?? "");
   const [title = "Chương chưa có tiêu đề", novelTitle = "Truyện chưa có tên"] = documentTitle.split("-").map(clean);
   const sourceText = clean(first(html, /id=["'](?:novelcontent|content|BookText|nr1)["'][^>]*>([\s\S]*?)<\/div>/i) ?? "");
@@ -53,6 +155,90 @@ function parse(html: string, url: URL): CrawledChapter | null {
   if (!externalId || sourceText.length < 80) return null;
   const nextHref = first(html, /<a[^>]+id=["'](?:pb_next|pb_next1)["'][^>]*href=["']([^"']+)/i) ?? first(html, /<a[^>]+href=["']([^"']+)["'][^>]*>\s*下一章\s*<\/a>/i);
   return { externalId, number: Number(title.match(/第\s*(\d+)\s*章/)?.[1]) || null, title, novelTitle, sourceUrl: url.toString(), sourceText, nextUrl: nextHref ? new URL(nextHref, url).toString() : null };
+}
+
+async function lookup85Novel(number: number | null) {
+  const attempts: CrawlAttempt[] = [];
+  const direct = await fetchHtml(BACKUP_INDEX_URL, "85novel-index", {}, attempts);
+  let html = direct.html;
+  if (!html) {
+    const proxyUrl = `https://r.jina.ai/http://${BACKUP_HOST}/book/2500946.html`;
+    html = (await fetchHtml(proxyUrl, "85novel-index-proxy", { "x-return-format": "html" }, attempts)).html;
+  }
+  if (!html) throw new CrawlBridgeError(`Không đọc được mục lục nguồn backup 85novel: ${attempts.map(formatAttempt).join("; ")}`, attempts);
+  const normalized = clean(html);
+  if (!/鸿蒙霸体诀|鴻蒙霸體訣/i.test(normalized) || !/鱼初见|魚初見/i.test(normalized)) {
+    const attempt: CrawlAttempt = { source: "85novel-index", stage: "parse", host: BACKUP_HOST, path: "/book/2500946.html", durationMs: direct.attempt.durationMs, responseBytes: direct.attempt.responseBytes, contentType: direct.attempt.contentType, error: "Mục lục không khớp tên truyện/tác giả đã xác minh" };
+    attempts.push(attempt);
+    throw new CrawlBridgeError("Nguồn backup không vượt qua kiểm tra tên truyện/tác giả.", attempts);
+  }
+
+  const links = [...html.matchAll(/<a\b([^>]*?)href=["']([^"']+)["']([^>]*)>([\s\S]*?)<\/a>/gi)]
+    .map((match) => {
+      const label = clean(match[4]);
+      const chapterNumber = Number(label.match(/第\s*(\d+)\s*章/)?.[1]);
+      const href = new URL(match[2], BACKUP_INDEX_URL);
+      return { chapterNumber, title: label, url: href.toString() };
+    })
+    .filter((link) => link.chapterNumber > 0 && link.url.startsWith(`https://${BACKUP_HOST}/book/2500946/`));
+  const latestNumber = links.reduce((max, link) => Math.max(max, link.chapterNumber), 0);
+  if (!latestNumber) {
+    const attempt: CrawlAttempt = { source: "85novel-index", stage: "parse", host: BACKUP_HOST, path: "/book/2500946.html", durationMs: direct.attempt.durationMs, responseBytes: direct.attempt.responseBytes, contentType: direct.attempt.contentType, error: "Không trích được số chương từ mục lục" };
+    attempts.push(attempt);
+    throw new CrawlBridgeError("Mục lục backup không có số chương hợp lệ.", attempts);
+  }
+  if (number === null) return { latestNumber, latestTitle: links.find((link) => link.chapterNumber === latestNumber)?.title ?? null };
+  const target = links.find((link) => link.chapterNumber === number);
+  if (!target) return { latestNumber, chapterUrl: null as string | null, error: `Nguồn backup hiện chưa liệt kê chương ${number}.`, diagnostics: attempts };
+  return { latestNumber, chapterUrl: target.url, title: target.title };
+}
+
+async function lookupPiaotiaLatest() {
+  const indexUrl = "https://www.piaotia.com/html/15/15390/";
+  const attempts: CrawlAttempt[] = [];
+  let html = (await fetchHtml(indexUrl, "piaotia-index", {}, attempts)).html;
+  if (!html) html = (await fetchHtml(`https://r.jina.ai/http://www.piaotia.com/html/15/15390/`, "piaotia-index-proxy", { "x-return-format": "html" }, attempts)).html;
+  if (!html) throw new CrawlBridgeError(`Không đọc được mục lục Piaotia: ${attempts.map(formatAttempt).join("; ")}`, attempts);
+  const numbers = [...html.matchAll(/第\s*(\d+)\s*章/g)].map((match) => Number(match[1])).filter(Number.isFinite);
+  if (!numbers.length) {
+    const attempt: CrawlAttempt = { source: "piaotia-index", stage: "parse", host: "www.piaotia.com", path: "/html/15/15390/", durationMs: 0, error: "Mục lục không có số chương để so sánh" };
+    attempts.push(attempt);
+    throw new CrawlBridgeError("Không xác định được chương mới nhất trên Piaotia.", attempts);
+  }
+  return { latestNumber: Math.max(...numbers) };
+}
+
+function parse85Novel(html: string, url: URL, metadata: { latestNumber: number; chapterUrl?: string; title?: string } | null): CrawledChapter | null {
+  const title = clean(metadata?.title ?? "");
+  const number = Number(title.match(/第\s*(\d+)\s*章/)?.[1]) || null;
+  const $ = load(html);
+  $("script,style,header,footer,nav,button").remove();
+  if (!title || !metadata?.chapterUrl) return null;
+  const selectors = [
+    "#chaptercontent", "#chapter-content", "#chapterContent", "#chapterBody", "#htmlContent", "#BookText", "#book_text",
+    ".chapter-content", ".chapter-body", ".read-content", ".read_txt", ".content_txt", ".chapter_cnt", "article", "#content",
+  ];
+  let markup = "";
+  for (const selector of selectors) {
+    const candidate = $(selector).first();
+    const candidateHtml = candidate.html() ?? "";
+    if (candidate.length && clean(candidate.text()).length >= 500) { markup = candidateHtml; break; }
+  }
+  // The site inserts a feedback button after the final paragraph. Do not store
+  // interface labels with chapter text.
+  markup = markup.split(/(?:這章太精彩了|这章太精彩了|内容有误|內容有誤)/i)[0];
+  const sourceText = clean(markup);
+  const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
+  if (!externalId || !number || !/第\s*\d+\s*章/.test(title) || sourceText.length < 500) return null;
+  return { externalId, number, title, novelTitle: "鴻蒙霸體訣", sourceUrl: url.toString(), sourceText, nextUrl: null };
+}
+
+function formatAttempt(attempt: CrawlAttempt) {
+  return `${attempt.source}/${attempt.stage} ${attempt.host}${attempt.path} ${attempt.error ?? `HTTP ${attempt.status ?? "?"}, ${attempt.responseBytes ?? 0} bytes`}`;
+}
+
+function isTransientAttempt(attempt: CrawlAttempt) {
+  return /HTTP (?:408|425|429|5\d\d)|timeout|fetch failed|network|aborted/i.test(attempt.error ?? "");
 }
 
 function parsePiaotia(html: string, url: URL): CrawledChapter | null {
@@ -81,6 +267,7 @@ function parsePiaotia(html: string, url: URL): CrawledChapter | null {
 
 function isSupportedSource(url: URL) {
   if (url.protocol !== "https:") return false;
+  if (url.hostname === BACKUP_HOST) return /^\/book\/2500946\/\d+\.html$/.test(url.pathname);
   if (XSW_HOSTS.has(url.hostname)) return /^\/\d+\/\d+\.html$/.test(url.pathname);
   if (PIAOTIA_HOSTS.has(url.hostname)) return /^\/html\/\d+\/\d+\/\d+\.html$/.test(url.pathname);
   return false;

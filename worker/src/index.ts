@@ -9,11 +9,11 @@ interface Env {
   CRAWL_BRIDGE_URL: string;
   CRAWL_BRIDGE_SECRET: string;
   AI_SAFETY_MODE?: string;
-  TRANSLATION_QUEUE: { send(message: { kind: "translation" }): Promise<void> };
+  TRANSLATION_QUEUE: { send(message: { kind: "translation" | "crawl" }): Promise<void> };
 }
 interface ScheduledEvent { readonly cron: string; readonly scheduledTime: number; }
 interface ExecutionContext { waitUntil(promise: Promise<unknown>): void; }
-interface TranslationQueueMessage { ack(): void; }
+interface TranslationQueueMessage { body?: { kind?: "translation" | "crawl" }; ack(): void; }
 interface TranslationQueueBatch { messages: TranslationQueueMessage[]; }
 
 // Liveness limits, not a total translation deadline. The provider can take a
@@ -52,6 +52,10 @@ const SIGNUP_ATTEMPT_LIMIT = 5;
 const signupAttempts = new Map<string, { count: number; startedAt: number }>();
 
 type CrawlJob = { id: string; book_id: string; kind: "import" | "prefetch" | "backfill"; start_url: string | null; max_chapters: number; attempts: number };
+type CrawlDiagnostic = { source?: string; stage?: string; host?: string; path?: string; status?: number; durationMs?: number; responseBytes?: number; contentType?: string; error?: string };
+class CrawlFailure extends Error {
+  constructor(message: string, readonly diagnostics: CrawlDiagnostic[] = []) { super(message); }
+}
 type TranslationJob = { id: string; chapter_id: string; attempts: number };
 type TranslationChunk = {
   id: string;
@@ -228,6 +232,13 @@ const worker = {
       await enqueueTranslationWork(env);
       return json({ accepted: true }, 202);
     }
+    // Source-only manual crawl wake. Keep this separate from /run so a
+    // crawler button can never spend AI quota as a side effect.
+    if (url.pathname === "/run-crawl" && request.method === "POST") {
+      if (!env.CRAWL_BRIDGE_SECRET || !constantTimeEqual(request.headers.get("x-crawl-bridge-secret") ?? "", env.CRAWL_BRIDGE_SECRET)) return new Response("Not found", { status: 404 });
+      await enqueueCrawlWork(env);
+      return json({ accepted: true }, 202);
+    }
     // This uses the exact same scheduler function as the 12-hour Cron trigger.
     // It is intentionally secret-protected so the owner can verify or run a
     // source-only catch-up without waiting until the next scheduled window.
@@ -264,9 +275,15 @@ const worker = {
         // A consumer owns this event until the checkpoint has persisted. This
         // is deliberately not waitUntil(), so a healthy stream is not killed
         // when the HTTP wake request has already returned.
-        console.info("Translation queue consumer started");
-        await runQueue(env, 1);
-        console.info("Translation queue consumer completed");
+        if (message.body?.kind === "crawl") {
+          console.info("Crawl queue consumer started");
+          await runCrawlQueue(env);
+          console.info("Crawl queue consumer completed");
+        } else {
+          console.info("Translation queue consumer started");
+          await runQueue(env, 1);
+          console.info("Translation queue consumer completed");
+        }
       } catch (error) {
         console.error("Queue consumer failed", error instanceof Error ? error.message : "unknown error");
       }
@@ -419,6 +436,7 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
     const [job] = await rpc<CrawlJob[]>(env, "claim_crawl_job");
     if (!job) break;
     const continuation = await processCrawlJob(env, job).catch(async (error) => {
+      console.error("Crawl job failed", { jobId: job.id, bookId: job.book_id, attempt: job.attempts, error: safeCrawlError(error), diagnostics: crawlDiagnostics(error).slice(0, 8) });
       await handleFailure(env, "crawl_jobs", job.id, job.attempts, error);
       return false;
     });
@@ -426,7 +444,7 @@ async function runQueue(env: Env, maxTranslations = Number.POSITIVE_INFINITY) {
     // continues immediately in a fresh event until the source has no next
     // chapter. This keeps each fetch bounded without waiting for the next
     // five-minute translation wake.
-    if (continuation) await enqueueTranslationWork(env);
+    if (continuation) await enqueueCrawlWork(env);
   }
   // A full chapter is deliberately checkpointed, but paying a fresh Queue
   // dispatch for every tiny fast slice made reading take minutes. Process a
@@ -565,7 +583,18 @@ async function scheduleCrawlJobs(env: Env) {
       console.warn("Scheduled crawl skipped", error instanceof Error ? error.message : "unknown error");
     }
   }
-  if (queued) await enqueueTranslationWork(env);
+  if (queued) await enqueueCrawlWork(env);
+}
+
+async function runCrawlQueue(env: Env) {
+  const [job] = await rpc<CrawlJob[]>(env, "claim_crawl_job");
+  if (!job) return;
+  const continuation = await processCrawlJob(env, job).catch(async (error) => {
+    console.error("Crawl job failed", { jobId: job.id, bookId: job.book_id, attempt: job.attempts, error: safeCrawlError(error), diagnostics: crawlDiagnostics(error).slice(0, 8) });
+    await handleFailure(env, "crawl_jobs", job.id, job.attempts, error);
+    return false;
+  });
+  if (continuation) await enqueueCrawlWork(env);
 }
 
 async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
@@ -581,15 +610,34 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
   if ((job.kind === "prefetch" || job.kind === "backfill") && !startUrl) {
     const latest = await rest<{ source_url: string }[]>(env, `/rest/v1/chapters?book_id=eq.${job.book_id}&select=source_url&order=chapter_number.desc.nullslast&limit=1`);
     if (!latest[0]) throw new Error("Truyện chưa có chương để lấy tiếp.");
-    startUrl = (await crawlChapter(env, latest[0].source_url)).nextUrl;
-    // The newest page has no next link: this is a successful no-op, not a
-    // failed crawl that should make the monitor look unhealthy.
-    if (!startUrl) {
-      await done(env, "crawl_jobs", job.id);
-      return false;
+    try {
+      startUrl = (await crawlChapter(env, latest[0].source_url, latestNumber?.chapter_number ?? undefined)).nextUrl;
+    } catch (primaryError) {
+      const expectedNumber = inferredStartNumber;
+      if (expectedNumber == null || !isHongmengPiaotiaSource(safeHost(latest[0].source_url), latest[0].source_url)) throw primaryError;
+      const backupUrl = await backupChapterUrl(env, expectedNumber).catch(() => null);
+      if (!backupUrl) throw new CrawlFailure(`Không đọc được chương mốc từ nguồn chính ${safeHost(latest[0].source_url)} và backup chưa có chương ${expectedNumber}: ${safeCrawlError(primaryError)}`, crawlDiagnostics(primaryError));
+      console.warn("Primary latest-page fetch failed; resuming from verified Hongmeng backup", { jobId: job.id, chapterNumber: expectedNumber, primaryHost: safeHost(latest[0].source_url), backupHost: "www.85novel.com", error: safeCrawlError(primaryError) });
+      startUrl = backupUrl;
     }
   }
-  if (!startUrl) throw new Error("Không tìm được liên kết chương kế tiếp từ nguồn.");
+  const startHost = startUrl ? safeHost(startUrl) : "";
+  if ((job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null && isHongmengPiaotiaSource(startHost, startUrl)) {
+    const selectedBackup = await selectFresherSource(env, inferredStartNumber, latestNumber?.chapter_number ?? null, job.id);
+    if (selectedBackup) startUrl = selectedBackup;
+  }
+  // A null primary next link can still mean the mirror is behind another
+  // verified source. Only mark the job done after the bounded source check.
+  if (!startUrl && inferredStartNumber != null && (job.kind === "prefetch" || job.kind === "backfill")) {
+    startUrl = await backupChapterUrl(env, inferredStartNumber).catch((error) => {
+      console.warn("Crawl backup lookup failed", { jobId: job.id, chapterNumber: inferredStartNumber, error: safeCrawlError(error) });
+      return null;
+    });
+  }
+  if (!startUrl) {
+    if (job.kind === "prefetch" || job.kind === "backfill") { await done(env, "crawl_jobs", job.id); return false; }
+    throw new Error("Không tìm được liên kết chương kế tiếp từ nguồn.");
+  }
   const chapters: Chapter[] = [];
   let next: string | null = startUrl;
   while (next && chapters.length < job.max_chapters) {
@@ -600,7 +648,8 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
       next = null;
       break;
     }
-    const chapter = await crawlChapter(env, next);
+    const expectedNumber = inferredStartNumber == null ? undefined : inferredStartNumber + chapters.length;
+    const chapter = await crawlWithBackup(env, next, expectedNumber, job.id);
     chapters.push(chapter);
     next = chapter.nextUrl;
   }
@@ -1154,17 +1203,102 @@ async function refreshModels(env: Env) {
   await rest(env, "/rest/v1/provider_models", { method: "POST", headers: { Prefer: "resolution=merge-duplicates" }, body: JSON.stringify(models.map((id) => ({ id, refreshed_at: new Date().toISOString() }))) });
 }
 
-async function crawlChapter(env: Env, sourceUrl: string): Promise<Chapter> {
+async function crawlChapter(env: Env, sourceUrl: string, expectedNumber?: number): Promise<Chapter> {
   const url = new URL(sourceUrl);
   const isXsw = ["m.xsw.tw", "www.xsw.tw"].includes(url.hostname) && /^\/\d+\/\d+\.html$/.test(url.pathname);
   const isPiaotia = ["www.piaotia.com", "piaotia.com"].includes(url.hostname) && /^\/html\/\d+\/\d+\/\d+\.html$/.test(url.pathname);
-  if (url.protocol !== "https:" || (!isXsw && !isPiaotia)) throw new Error("Nguồn không được hỗ trợ.");
+  const is85Novel = url.hostname === "www.85novel.com" && /^\/book\/2500946\/\d+\.html$/.test(url.pathname);
+  if (url.protocol !== "https:" || (!isXsw && !isPiaotia && !is85Novel)) throw new Error("Nguồn không được hỗ trợ.");
   if (!env.CRAWL_BRIDGE_URL || !env.CRAWL_BRIDGE_SECRET) throw new NonRetriableError("Crawler bridge chưa được cấu hình.");
-  const response = await fetch(`${env.CRAWL_BRIDGE_URL.replace(/\/$/, "")}?url=${encodeURIComponent(url.toString())}`, { headers: { "x-crawl-bridge-secret": env.CRAWL_BRIDGE_SECRET } });
-  const payload = await response.json().catch(() => null) as Omit<Chapter, "contentHash"> | { error?: string } | null;
-  if (!response.ok || !payload || !("sourceText" in payload) || !payload.sourceText || !payload.externalId) throw new Error((payload && "error" in payload && payload.error) || "Nguồn không thể truy cập.");
-  return { ...payload, contentHash: await sha256(payload.sourceText) };
+  const params = new URLSearchParams({ url: url.toString() });
+  if (expectedNumber != null) params.set("expectedNumber", String(expectedNumber));
+  const payload = await requestCrawlBridge(env, params);
+  if (typeof payload.sourceText !== "string" || !payload.sourceText || typeof payload.externalId !== "string") {
+    const diagnostics = Array.isArray(payload.diagnostics) ? payload.diagnostics.slice(0, 8) as CrawlDiagnostic[] : [];
+    throw new CrawlFailure(typeof payload.error === "string" ? payload.error : `Crawler bridge trả payload thiếu dữ liệu (HTTP ${String(payload.status ?? "?")}).`, diagnostics);
+  }
+  const chapter = payload as unknown as Omit<Chapter, "contentHash">;
+  const minChapterChars = is85Novel || isHongmengPiaotiaSource(url.hostname, url.toString()) ? 500 : 80;
+  if (!chapter.number || !/^第\s*\d+\s*章/.test(chapter.title) || chapter.sourceText.trim().length < minChapterChars) {
+    throw new CrawlFailure(`Dữ liệu chương không đạt kiểm tra chất lượng: title=${chapter.title.slice(0, 80)}, number=${chapter.number ?? "null"}, chars=${chapter.sourceText.length}.`, []);
+  }
+  return { ...chapter, contentHash: await sha256(chapter.sourceText) };
 }
+
+async function crawlWithBackup(env: Env, sourceUrl: string, expectedNumber: number | undefined, jobId: string): Promise<Chapter> {
+  try {
+    const primary = await crawlChapter(env, sourceUrl, expectedNumber);
+    if (expectedNumber != null && primary.number !== expectedNumber) throw new CrawlFailure(`Số chương lệch: cần ${expectedNumber}, nguồn trả ${primary.number ?? "không có"}.`, []);
+    return primary;
+  } catch (primaryError) {
+    const host = safeHost(sourceUrl);
+    const isHongmengPrimary = isHongmengPiaotiaSource(host, sourceUrl);
+    if (!isHongmengPrimary || expectedNumber == null) throw primaryError;
+    let backupUrl: string | null;
+    try { backupUrl = await backupChapterUrl(env, expectedNumber); }
+    catch (backupLookupError) {
+      throw new CrawlFailure(`Nguồn chính (${host}) lỗi: ${safeCrawlError(primaryError)}. Không truy vấn được mục lục backup 85novel cho chương ${expectedNumber}: ${safeCrawlError(backupLookupError)}`, [...crawlDiagnostics(primaryError), ...crawlDiagnostics(backupLookupError)]);
+    }
+    if (!backupUrl) throw new CrawlFailure(`${safeCrawlError(primaryError)} Backup 85novel chưa liệt kê chương ${expectedNumber}.`, crawlDiagnostics(primaryError));
+    console.warn("Primary crawl failed; using verified Hongmeng backup", { jobId, chapterNumber: expectedNumber, primaryHost: host, backupHost: "www.85novel.com", error: safeCrawlError(primaryError) });
+    try { return await crawlChapter(env, backupUrl, expectedNumber).then((chapter) => {
+      if (chapter.number !== expectedNumber) throw new CrawlFailure(`Backup lệch số chương: cần ${expectedNumber}, nguồn trả ${chapter.number ?? "không có"}.`);
+      return chapter;
+    }); }
+    catch (backupError) { throw new CrawlFailure(`Crawl chương ${expectedNumber} thất bại. Nguồn chính (${host}): ${safeCrawlError(primaryError)}. Nguồn backup (85novel): ${safeCrawlError(backupError)}`, [...crawlDiagnostics(primaryError), ...crawlDiagnostics(backupError)]); }
+  }
+}
+
+async function selectFresherSource(env: Env, expectedNumber: number, primaryLatest: number | null, jobId: string) {
+  try {
+    const [primary, backup] = await Promise.all([
+      requestCrawlBridge(env, new URLSearchParams({ sourceLatest: "piaotia" })),
+      requestCrawlBridge(env, new URLSearchParams({ backup: "hongmeng", latest: "1" })),
+    ]);
+    const primaryLatestNumber = "latestNumber" in primary && typeof primary.latestNumber === "number" ? primary.latestNumber : primaryLatest ?? 0;
+    const backupLatestNumber = "latestNumber" in backup && typeof backup.latestNumber === "number" ? backup.latestNumber : 0;
+    if (backupLatestNumber <= primaryLatestNumber) return null;
+    const backupUrl = await backupChapterUrl(env, expectedNumber);
+    if (!backupUrl) {
+      console.warn("Hongmeng backup is ahead but does not expose the next expected chapter", { jobId, expectedNumber, primaryLatestNumber, backupLatestNumber });
+      return null;
+    }
+    console.info("Hongmeng backup is ahead of primary", { jobId, expectedNumber, primaryLatestNumber, backupLatestNumber, selectedHost: "www.85novel.com" });
+    return backupUrl;
+  } catch (error) {
+    console.warn("Hongmeng source freshness comparison failed; keeping primary", { jobId, expectedNumber, error: safeCrawlError(error) });
+    return null;
+  }
+}
+
+async function backupChapterUrl(env: Env, number: number) {
+  const payload = await requestCrawlBridge(env, new URLSearchParams({ backup: "hongmeng", number: String(number) }));
+  return "chapterUrl" in payload && typeof payload.chapterUrl === "string" ? payload.chapterUrl : null;
+}
+
+async function requestCrawlBridge(env: Env, params: URLSearchParams): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 18_000);
+  try {
+    const response = await fetch(`${env.CRAWL_BRIDGE_URL.replace(/\/$/, "")}?${params}`, { headers: { "x-crawl-bridge-secret": env.CRAWL_BRIDGE_SECRET }, signal: controller.signal });
+    const text = await response.text();
+    let payload: Record<string, unknown>;
+    try { payload = JSON.parse(text) as Record<string, unknown>; }
+    catch { throw new CrawlFailure(`Crawler bridge trả HTTP ${response.status} nhưng body không phải JSON (${text.slice(0, 120)}).`); }
+    if (!response.ok) throw new CrawlFailure(`Crawler bridge HTTP ${response.status}: ${String(payload.error ?? response.statusText).slice(0, 400)}`, Array.isArray(payload.diagnostics) ? payload.diagnostics.slice(0, 8) as CrawlDiagnostic[] : []);
+    return payload;
+  } catch (error) {
+    if (controller.signal.aborted) throw new CrawlFailure("Crawler bridge timeout sau 18 giây.");
+    throw error;
+  } finally { clearTimeout(timer); }
+}
+
+function isHongmengPiaotiaSource(host: string, sourceUrl: string | null) {
+  return ["www.piaotia.com", "piaotia.com"].includes(host) && Boolean(sourceUrl && /\/html\/15\/15390\//.test(sourceUrl));
+}
+function safeHost(value: string | null) { try { return value ? new URL(value).hostname : ""; } catch { return "invalid-url"; } }
+function crawlDiagnostics(error: unknown) { return error instanceof CrawlFailure ? error.diagnostics : []; }
+function safeCrawlError(error: unknown) { return (error instanceof Error ? error.message : "Lỗi không xác định").replace(/https?:\/\/[^\s"']+/gi, "[url]").replace(/[\r\n]+/g, " ").slice(0, 1_400); }
 function isPiaotiaDirectoryUrl(value: string) {
   try {
     const url = new URL(value);
@@ -1237,13 +1371,17 @@ async function wakeNextTranslationChunk(env: Env) {
 async function enqueueTranslationWork(env: Env) {
   await env.TRANSLATION_QUEUE.send({ kind: "translation" });
 }
+async function enqueueCrawlWork(env: Env) {
+  await env.TRANSLATION_QUEUE.send({ kind: "crawl" });
+}
 
 async function hasReadyTranslationJob(env: Env) {
   const rows = await rest<Array<{ id: string }>>(env, "/rest/v1/translation_jobs?status=eq.queued&next_run_at=lte.now()&select=id&limit=1");
   return rows.length > 0;
 }
 async function retry(env: Env, table: string, id: string, attempts: number, error: unknown): Promise<boolean> {
-  const message = error instanceof Error ? error.message.slice(0, 500) : "Worker lỗi.";
+  const maxMessageLength = table === "crawl_jobs" ? 1_600 : 500;
+  const message = safeCrawlError(error).slice(0, maxMessageLength);
   // Retry only known transient transport failures. A checkpoint is at most
   // ~500 source characters, so the worst case is two duplicate requests —
   // never an unbounded paid loop. Validation, quota and malformed output stay
@@ -1251,6 +1389,16 @@ async function retry(env: Env, table: string, id: string, attempts: number, erro
   const retryableTranslationFailure = table === "translation_jobs"
     && attempts < MAX_TRANSIENT_TRANSLATION_ATTEMPTS
     && /AI stream|AI provider HTTP (?:408|409|429|5\d\d)|network|fetch|timeout|aborted/i.test(message);
+  const retryableCrawlFailure = table === "crawl_jobs"
+    && attempts < 3
+    && /HTTP (?:408|425|429|5\d\d)|network|fetch|timeout|aborted|bridge timeout/i.test(message);
+  if (retryableCrawlFailure) {
+    const retryNumber = attempts;
+    const delayMs = Math.min(15 * 60_000, 30_000 * 2 ** Math.max(0, retryNumber - 1));
+    const retryMessage = `Crawler gặp lỗi kết nối tạm thời; tự thử lại lần ${retryNumber}/2 sau ${Math.ceil(delayMs / 1000)} giây. ${message}`;
+    await rest(env, `/rest/v1/crawl_jobs?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date(Date.now() + delayMs).toISOString(), locked_at: null, error_message: retryMessage }) });
+    return true;
+  }
   if (retryableTranslationFailure) {
     const retryNumber = attempts;
     const retryMessage = `Provider tạm gián đoạn; Worker sẽ tự thử lại lần ${retryNumber}/${MAX_TRANSIENT_TRANSLATION_ATTEMPTS - 1} từ checkpoint đã lưu.`;

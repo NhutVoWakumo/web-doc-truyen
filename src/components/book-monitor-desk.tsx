@@ -49,6 +49,8 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
   const [emergencyMessage, setEmergencyMessage] = useState<string | null>(null);
   const [batchRetrying, setBatchRetrying] = useState(false);
   const [batchRetryMessage, setBatchRetryMessage] = useState<string | null>(null);
+  const [crawlTriggering, setCrawlTriggering] = useState(false);
+  const [crawlMessage, setCrawlMessage] = useState<string | null>(null);
 
   const load = useCallback(async (activeSession: Session | null, quiet = false) => {
     if (!activeSession) return;
@@ -127,6 +129,20 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
     finally { setBatchRetrying(false); }
   };
 
+  const triggerCrawler = async () => {
+    if (!session || crawlTriggering) return;
+    setCrawlTriggering(true); setCrawlMessage(null);
+    try {
+      const response = await fetch(`/api/books/${bookId}/monitor/crawl`, { method: "POST", headers: headers(session), cache: "no-store" });
+      const result = await response.json() as { error?: string; message?: string };
+      if (!response.ok) throw new Error(result.error ?? "Không thể bắt đầu crawl.");
+      setCrawlMessage(result.message ?? "Đã gửi yêu cầu crawl.");
+      window.setTimeout(() => void load(session, true), 1_200);
+    } catch (reason) {
+      setCrawlMessage(reason instanceof Error ? reason.message : "Không thể bắt đầu crawl.");
+    } finally { setCrawlTriggering(false); }
+  };
+
   if (!supabase) return <main className="monitor-shell"><section className="monitor-empty"><WarningCircle size={28} /><h1>Supabase chưa được cấu hình</h1></section></main>;
   if (!session && !loading) return <main className="monitor-shell"><section className="monitor-empty"><WarningCircle size={28} /><h1>Đăng nhập để xem bảng trực</h1><Link href={`/books/${bookId}`} className="monitor-button">Mở trình đọc</Link></section></main>;
   if (loading && !monitor) return <main className="monitor-shell"><div className="monitor-skeleton" aria-label="Đang tải bảng theo dõi"><i /><i /><i /><i /></div></main>;
@@ -142,6 +158,7 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
     {wakeMessage && <p className="monitor-notice" role="status">{wakeMessage}</p>}
     {emergencyMessage && <p className="monitor-notice" role="status">{emergencyMessage}</p>}
     {batchRetryMessage && <p className="monitor-notice" role="status">{batchRetryMessage}</p>}
+    {crawlMessage && <p className="monitor-notice" role="status">{crawlMessage}</p>}
     <section className={`monitor-status ${hasIssue ? "is-issue" : ""}`}><Pulse size={19} /><div><strong>{queueLabel}</strong><span>{monitor.queue.stale ? `${monitor.queue.stale} job không tiến triển quá 2 phút cần phục hồi.` : monitor.queue.active ? `${monitor.queue.active} job đang tồn tại; Worker sẽ chỉ lấy một stream mỗi lượt.` : "Không có lỗi hoặc job dịch đang kẹt được ghi nhận."}</span></div>{monitor.queue.oldestQueuedAt && <small>Job chờ lâu nhất: {relativeTime(monitor.queue.oldestQueuedAt)}</small>}</section>
     <section className="monitor-board">
       <div className="monitor-main">
@@ -151,7 +168,7 @@ export function BookMonitorDesk({ bookId }: { bookId: string }) {
       <aside className="monitor-aside">
         <section className="monitor-frame monitor-counts"><p className="monitor-kicker">Tiến độ bộ truyện</p><h2>{formatter.format(monitor.counts.ready)} <span>đã dịch</span></h2><div className="monitor-counts__bar"><span style={{ width: `${Math.round((monitor.counts.ready / Math.max(1, Object.values(monitor.counts).reduce((sum, count) => sum + count, 0))) * 100)}%` }} /></div><dl><div><dt>Tổng chương</dt><dd>{formatter.format(Object.values(monitor.counts).reduce((sum, count) => sum + count, 0))}</dd></div><div><dt>Đang dịch</dt><dd>{formatter.format(monitor.counts.translating)}</dd></div><div><dt>Đang chờ</dt><dd>{formatter.format(monitor.counts.queued)}</dd></div><div><dt>Lỗi</dt><dd className={monitor.counts.failed ? "is-danger" : ""}>{formatter.format(monitor.counts.failed)}</dd></div></dl></section>
         <section className="monitor-frame"><p className="monitor-kicker">AI hôm nay</p><h2>Ngân sách đã dùng</h2><dl className="monitor-metrics"><div><dt>Lượt gọi</dt><dd>{formatter.format(monitor.usage.request_count)}</dd></div><div><dt>Token provider trả về</dt><dd>{monitor.usage.token_usage_request_count ? formatter.format(monitor.usage.total_tokens) : "—"}</dd></div><div><dt>Ký tự nguồn</dt><dd>{formatter.format(monitor.usage.input_chars)}</dd></div><div><dt>Checkpoint đã khóa</dt><dd>{formatter.format(monitor.chunks.done)}</dd></div><div><dt>Checkpoint đang chạy</dt><dd>{formatter.format(monitor.chunks.running)}</dd></div><div><dt>Memory thuật ngữ</dt><dd>{formatter.format(monitor.memoryTerms)}</dd></div></dl><p className="monitor-help">Checkpoint đã khóa không bị gửi dịch lại khi Worker phục hồi. Token chỉ hiển thị khi provider có trả usage.</p></section>
-        <section className="monitor-frame"><p className="monitor-kicker">Crawler</p><h2>Lần chạy gần đây</h2>{monitor.crawlJobs.length ? <ul className="monitor-crawl-list">{monitor.crawlJobs.slice(0, 4).map((job) => <li key={job.id}><span className={`monitor-dot is-${job.status}`} /><div><strong>{statusLabel(job.status)}</strong><small>{job.kind} · {relativeTime(job.created_at)}</small></div></li>)}</ul> : <p className="monitor-help">Chưa có crawler job cho bộ này.</p>}</section>
+        <section className="monitor-frame"><div className="monitor-frame__heading"><div><p className="monitor-kicker">Crawler</p><h2>Lần chạy gần đây</h2></div><button className="monitor-button monitor-button--quiet" disabled={crawlTriggering || monitor.crawlJobs.some((job) => job.status === "queued" || job.status === "running")} onClick={() => void triggerCrawler()}>{crawlTriggering ? "Đang xếp…" : monitor.crawlJobs.some((job) => job.status === "queued" || job.status === "running") ? "Đang crawl" : "Crawl chương mới"}</button></div>{monitor.crawlJobs.length ? <ul className="monitor-crawl-list">{monitor.crawlJobs.slice(0, 4).map((job) => <li key={job.id}><span className={`monitor-dot is-${job.status}`} /><div><strong>{statusLabel(job.status)}</strong><small>{job.kind} · {relativeTime(job.created_at)}</small>{job.error_message && <small>{job.error_message}</small>}</div></li>)}</ul> : <p className="monitor-help">Chưa có crawler job cho bộ này. Nút trên sẽ xếp một lượt crawl nguồn, không gọi AI.</p>}</section>
       </aside>
     </section>
     {error && <p className="monitor-error" role="alert">Lần làm mới gần nhất thất bại: {error}</p>}
