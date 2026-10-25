@@ -55,6 +55,10 @@ async function crawl(url: URL, expectedNumber: number | null): Promise<CrawledCh
     const chapter = parse(direct.html, url, backupMetadata);
     if (chapter) return with85Next(chapter);
     attempts.push(parseFailure("direct", url, direct));
+    if (url.hostname === BACKUP_HOST) {
+      const framedChapter = await parse85NovelFrame(direct.html, url, backupMetadata, attempts);
+      if (framedChapter) return with85Next(framedChapter);
+    }
   }
 
   const proxyUrl = `https://r.jina.ai/http://${url.hostname}${url.pathname}${url.search}`;
@@ -63,6 +67,10 @@ async function crawl(url: URL, expectedNumber: number | null): Promise<CrawledCh
     const chapter = parse(proxy.html, url, backupMetadata);
     if (chapter) return with85Next(chapter);
     attempts.push(parseFailure("reader-proxy", url, proxy));
+    if (url.hostname === BACKUP_HOST) {
+      const framedChapter = await parse85NovelFrame(proxy.html, url, backupMetadata, attempts);
+      if (framedChapter) return with85Next(framedChapter);
+    }
   }
 
   const summary = attempts.map((attempt) => `${attempt.source}/${attempt.stage}: ${attempt.error ?? `HTTP ${attempt.status ?? "?"}, ${attempt.responseBytes ?? 0} bytes`}`).join("; ");
@@ -224,6 +232,33 @@ function parse85Novel(html: string, url: URL, metadata: { latestNumber: number; 
     const candidateHtml = candidate.html() ?? "";
     if (candidate.length && clean(candidate.text()).length >= 500) { markup = candidateHtml; break; }
   }
+  // 85novel occasionally changes the reader's container id/class. Prefer a
+  // semantic paragraph block over silently treating a valid chapter as a
+  // broken fetch. Avoid the whole document/body: score leaf-ish divs by prose
+  // density and length, then keep the existing strict chapter/length checks.
+  if (!markup) {
+    const candidates = $("main, article, section, div")
+      .toArray()
+      .map((element) => {
+        const node = $(element);
+        const text = clean(node.text());
+        const paragraphs = node.find("p").length;
+        const chineseChars = (text.match(/[\u3400-\u9fff]/g) ?? []).length;
+        return { node, text, paragraphs, chineseChars };
+      })
+      .filter(({ node, text, paragraphs, chineseChars }) =>
+        text.length >= 500
+        && chineseChars >= 300
+        && chineseChars / Math.max(1, text.length) >= 0.45
+        && (paragraphs >= 3 || node.find("br").length >= 5),
+      )
+      // Nested containers duplicate their children's text. The smallest
+      // container with substantial prose is more likely the reader than a
+      // page wrapper that also includes navigation and footer content.
+      .sort((left, right) => left.text.length - right.text.length);
+    const candidate = candidates[0];
+    if (candidate) markup = candidate.node.html() ?? "";
+  }
   // The site inserts a feedback button after the final paragraph. Do not store
   // interface labels with chapter text.
   markup = markup.split(/(?:這章太精彩了|这章太精彩了|内容有误|內容有誤)/i)[0];
@@ -231,6 +266,38 @@ function parse85Novel(html: string, url: URL, metadata: { latestNumber: number; 
   const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
   if (!externalId || !number || !/第\s*\d+\s*章/.test(title) || sourceText.length < 500) return null;
   return { externalId, number, title, novelTitle: "鴻蒙霸體訣", sourceUrl: url.toString(), sourceText, nextUrl: null };
+}
+
+async function parse85NovelFrame(
+  html: string,
+  chapterUrl: URL,
+  metadata: { latestNumber: number; chapterUrl?: string; title?: string } | null,
+  attempts: CrawlAttempt[],
+) {
+  const $ = load(html);
+  const frameUrls = $("iframe[src]")
+    .toArray()
+    .map((frame) => {
+      try { return new URL($(frame).attr("src") ?? "", chapterUrl); }
+      catch { return null; }
+    })
+    .filter((frame): frame is URL => Boolean(
+      frame
+      && frame.protocol === "https:"
+      && frame.hostname === BACKUP_HOST
+      && /^\/book\/2500946\//.test(frame.pathname)
+      && frame.toString() !== chapterUrl.toString(),
+    ))
+    .slice(0, 2);
+
+  for (const frameUrl of frameUrls) {
+    const result = await fetchHtml(frameUrl.toString(), "85novel-reader-frame", {}, attempts);
+    if (!result.html) continue;
+    const chapter = parse85Novel(result.html, chapterUrl, metadata);
+    if (chapter) return chapter;
+    attempts.push(parseFailure("85novel-reader-frame", frameUrl, result));
+  }
+  return null;
 }
 
 function formatAttempt(attempt: CrawlAttempt) {
