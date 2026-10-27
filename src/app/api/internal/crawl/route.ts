@@ -10,6 +10,7 @@ const XSW_HOSTS = new Set(["m.xsw.tw", "www.xsw.tw"]);
 const PIAOTIA_HOSTS = new Set(["www.piaotia.com", "piaotia.com"]);
 const BACKUP_HOST = "www.85novel.com";
 const BACKUP_INDEX_URL = `https://${BACKUP_HOST}/book/2500946.html`;
+const MIN_85NOVEL_CHAPTER_CHARS = 1_200;
 
 export async function GET(request: NextRequest) {
   const secret = process.env.CRAWL_BRIDGE_SECRET;
@@ -140,7 +141,7 @@ async function fetchHtml(input: string, source: string, headers: Record<string, 
 function parseFailure(source: string, url: URL, result: { html: string; attempt: CrawlAttempt }): CrawlAttempt {
   const text = clean(result.html);
   let error = "Không nhận dạng được trang chương";
-  if (url.hostname === BACKUP_HOST) error = "Mục lục xác nhận đúng chương nhưng không trích được body đủ 500 ký tự; có thể DOM nguồn đã đổi";
+  if (url.hostname === BACKUP_HOST) error = `Mục lục xác nhận đúng chương nhưng không trích được body đủ ${MIN_85NOVEL_CHAPTER_CHARS} ký tự; có thể DOM nguồn đã đổi`;
   else if (/captcha|verify you are human|security verification/i.test(text)) error = "Nguồn trả trang xác minh bot thay vì chương";
   else if (text.length < 120) error = `HTML quá ngắn (${text.length} ký tự)`;
   else if (!/第\s*\d+\s*章/.test(text)) error = "Thiếu tiêu đề/số chương";
@@ -224,18 +225,24 @@ function parse85Novel(html: string, url: URL, metadata: { latestNumber: number; 
   if (!title || !metadata?.chapterUrl) return null;
   const selectors = [
     "#chaptercontent", "#chapter-content", "#chapterContent", "#chapterBody", "#htmlContent", "#BookText", "#book_text",
-    ".chapter-content", ".chapter-body", ".read-content", ".read_txt", ".content_txt", ".chapter_cnt", "article", "#content",
+    ".chapter-content", ".chapter-body", ".read-content", ".read_txt", ".content_txt", ".chapter_cnt", ".indent-10", "article", "#content",
   ];
   let markup = "";
+  let selectedLength = 0;
   for (const selector of selectors) {
-    const candidate = $(selector).first();
-    const candidateHtml = candidate.html() ?? "";
-    if (candidate.length && clean(candidate.text()).length >= 500) { markup = candidateHtml; break; }
+    for (const candidate of $(selector).toArray()) {
+      const text = clean($(candidate).text());
+      if (isFull85NovelBody(text) && text.length > selectedLength) {
+        markup = $(candidate).html() ?? "";
+        selectedLength = text.length;
+      }
+    }
   }
-  // 85novel occasionally changes the reader's container id/class. Prefer a
-  // semantic paragraph block over silently treating a valid chapter as a
-  // broken fetch. Avoid the whole document/body: score leaf-ish divs by prose
-  // density and length, then keep the existing strict chapter/length checks.
+  // If the site's semantic container changed, only accept a substantial
+  // chapter-like block. The previous heuristic chose the *smallest* matching
+  // nested div, which could be a few paragraphs and still pass the 500-char
+  // guard. Prefer the largest complete-looking prose block and fail closed if
+  // the source no longer exposes one.
   if (!markup) {
     const candidates = $("main, article, section, div")
       .toArray()
@@ -247,15 +254,12 @@ function parse85Novel(html: string, url: URL, metadata: { latestNumber: number; 
         return { node, text, paragraphs, chineseChars };
       })
       .filter(({ node, text, paragraphs, chineseChars }) =>
-        text.length >= 500
-        && chineseChars >= 300
+        isFull85NovelBody(text)
+        && chineseChars >= 900
         && chineseChars / Math.max(1, text.length) >= 0.45
         && (paragraphs >= 3 || node.find("br").length >= 5),
       )
-      // Nested containers duplicate their children's text. The smallest
-      // container with substantial prose is more likely the reader than a
-      // page wrapper that also includes navigation and footer content.
-      .sort((left, right) => left.text.length - right.text.length);
+      .sort((left, right) => right.text.length - left.text.length);
     const candidate = candidates[0];
     if (candidate) markup = candidate.node.html() ?? "";
   }
@@ -264,8 +268,15 @@ function parse85Novel(html: string, url: URL, metadata: { latestNumber: number; 
   markup = markup.split(/(?:這章太精彩了|这章太精彩了|内容有误|內容有誤)/i)[0];
   const sourceText = clean(markup);
   const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
-  if (!externalId || !number || !/第\s*\d+\s*章/.test(title) || sourceText.length < 500) return null;
+  if (!externalId || !number || !/第\s*\d+\s*章/.test(title) || !isFull85NovelBody(sourceText)) return null;
   return { externalId, number, title, novelTitle: "鴻蒙霸體訣", sourceUrl: url.toString(), sourceText, nextUrl: null };
+}
+
+function isFull85NovelBody(text: string) {
+  const chineseChars = (text.match(/[\u3400-\u9fff]/g) ?? []).length;
+  return text.length >= MIN_85NOVEL_CHAPTER_CHARS
+    && chineseChars >= 900
+    && chineseChars / Math.max(1, text.length) >= 0.45;
 }
 
 async function parse85NovelFrame(

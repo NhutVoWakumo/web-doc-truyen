@@ -1218,7 +1218,9 @@ async function crawlChapter(env: Env, sourceUrl: string, expectedNumber?: number
     throw new CrawlFailure(typeof payload.error === "string" ? payload.error : `Crawler bridge trả payload thiếu dữ liệu (HTTP ${String(payload.status ?? "?")}).`, diagnostics);
   }
   const chapter = payload as unknown as Omit<Chapter, "contentHash">;
-  const minChapterChars = is85Novel || isHongmengPiaotiaSource(url.hostname, url.toString()) ? 500 : 80;
+  // 85novel is the Hongmeng backup. Short partial DOM subtrees can contain
+  // 500+ characters and previously passed validation as complete chapters.
+  const minChapterChars = is85Novel || isHongmengPiaotiaSource(url.hostname, url.toString()) ? 1_200 : 80;
   if (!chapter.number || !/^第\s*\d+\s*章/.test(chapter.title) || chapter.sourceText.trim().length < minChapterChars) {
     throw new CrawlFailure(`Dữ liệu chương không đạt kiểm tra chất lượng: title=${chapter.title.slice(0, 80)}, number=${chapter.number ?? "null"}, chars=${chapter.sourceText.length}.`, []);
   }
