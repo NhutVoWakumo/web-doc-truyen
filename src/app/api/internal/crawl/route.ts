@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { load } from "cheerio";
+import { restore85NovelChapterOrder } from "@/lib/85novel-order";
 
 type CrawledChapter = { externalId: string; number: number | null; title: string; novelTitle: string; sourceUrl: string; sourceText: string; nextUrl: string | null };
 type CrawlAttempt = { source: string; stage: "fetch" | "parse"; host: string; path: string; status?: number; durationMs: number; responseBytes?: number; contentType?: string; error?: string };
@@ -266,7 +267,12 @@ function parse85Novel(html: string, url: URL, metadata: { latestNumber: number; 
   // The site inserts a feedback button after the final paragraph. Do not store
   // interface labels with chapter text.
   markup = markup.split(/(?:這章太精彩了|这章太精彩了|内容有误|內容有誤)/i)[0];
-  const sourceText = clean(markup);
+  const ordered = restore85NovelChapterOrder(markup);
+  // 85novel deliberately shuffles the initial HTML and restores it client-side.
+  // Never fall back to the raw blocks: when the ordering contract disappears
+  // or changes, fail closed instead of saving a plausible-length shuffle.
+  if (!ordered?.recognized || !ordered.valid) return null;
+  const sourceText = clean(ordered.text);
   const externalId = url.pathname.match(/\/(\d+)\.html$/)?.[1];
   if (!externalId || !number || !/第\s*\d+\s*章/.test(title) || !isFull85NovelBody(sourceText)) return null;
   return { externalId, number, title, novelTitle: "鴻蒙霸體訣", sourceUrl: url.toString(), sourceText, nextUrl: null };
