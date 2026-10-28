@@ -234,7 +234,13 @@ function parse85Novel(html: string, url: URL, metadata: { latestNumber: number; 
     for (const candidate of $(selector).toArray()) {
       const text = clean($(candidate).text());
       if (isFull85NovelBody(text) && text.length > selectedLength) {
-        markup = $(candidate).html() ?? "";
+        // 85novel keeps the order-restoration metadata on the content node
+        // itself. Preserve that wrapper when this selector matches the node;
+        // otherwise restore85NovelChapterOrder only receives its children and
+        // has no safe way to tell how the paragraphs were shuffled.
+        markup = $(candidate).attr("data-chapter-content") != null
+          ? $.html(candidate)
+          : $(candidate).html() ?? "";
         selectedLength = text.length;
       }
     }
