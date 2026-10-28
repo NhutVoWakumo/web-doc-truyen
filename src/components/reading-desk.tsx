@@ -261,7 +261,24 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
   const loadChapterDetail = useCallback(async (chapter: ChapterSummary, options: { force?: boolean; display?: boolean; fromRealtime?: boolean } = {}) => {
     if (!supabase || !session) return null;
     const { force = false, display = true, fromRealtime = false } = options;
-    const cached = readCachedDetail(session.user.id, chapter.id);
+    let cached = readCachedDetail(session.user.id, chapter.id);
+    let invalidatedIdleTranslation = false;
+    // Recover caches written by older clients which changed a ready chapter's
+    // status to idle but left its previous Vietnamese text behind.
+    if (chapter.translation_status === "idle" && cached?.translated_text) {
+      cached = {
+        ...cached,
+        translation_status: "idle",
+        translation_progress: chapter.translation_progress,
+        translation_error: chapter.translation_error,
+        translated_text: null,
+        translation_draft: null,
+        translation_chunk_draft: null,
+        translation_title: null,
+      };
+      invalidatedIdleTranslation = true;
+      rememberChapterDetail(session.user.id, cached);
+    }
     const cacheMatches = cached
       && cached.title === chapter.title
       && cached.translation_status === chapter.translation_status
@@ -272,7 +289,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     // while continuing to show the cached text without a loading flash.
     const staleReadyCache = chapter.translation_status === "ready"
       && (!cached?.fetched_at || Date.now() - cached.fetched_at > 24 * 60 * 60_000);
-    if (cacheMatches && !force && !staleReadyCache) {
+    if (cacheMatches && !force && !staleReadyCache && !invalidatedIdleTranslation) {
       if (display && chapterIdRef.current === chapter.id) {
         setDetail(cached);
         setContentLoading(false);
@@ -283,8 +300,11 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     // A translation signal only contains status/progress, never the current
     // Vietnamese draft. Replacing the cached detail with that partial row
     // made the renderer fall back to source_text (Chinese) until its next
-    // full fetch. Keep the reader's durable draft on these tiny updates.
-    if (fromRealtime && cached && chapter.translation_status !== "ready") {
+    // full fetch. Keep the reader's durable draft on incremental updates, but
+    // do not preserve a completed translation across a reset/re-crawl: the
+    // database may have deliberately cleared it while localStorage still has
+    // the previous result.
+    if (fromRealtime && cached && chapter.translation_status !== "ready" && cached.translation_status === chapter.translation_status) {
       const next: ChapterDetail = {
         ...cached,
         title: chapter.title,
@@ -300,11 +320,32 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
       return next;
     }
 
+    if (fromRealtime && cached?.translation_status === "ready" && chapter.translation_status !== "ready") {
+      const invalidated: ChapterDetail = {
+        ...cached,
+        title: chapter.title,
+        translation_status: chapter.translation_status,
+        translation_progress: chapter.translation_progress,
+        translation_error: chapter.translation_error,
+        translated_text: null,
+        translation_draft: null,
+        translation_chunk_draft: null,
+        translation_title: null,
+      };
+      cached = invalidated;
+      invalidatedIdleTranslation = true;
+      rememberChapterDetail(session.user.id, invalidated);
+      if (display && chapterIdRef.current === chapter.id) {
+        setDetail(invalidated);
+        setContentLoading(false);
+      }
+    }
+
     if (display && chapterIdRef.current === chapter.id) {
       setDetail(cached ?? null);
       setContentLoading(!cached);
     }
-    const includeSource = chapter.translation_status !== "ready" && !fromRealtime;
+    const includeSource = chapter.translation_status !== "ready" && (!fromRealtime || invalidatedIdleTranslation);
     const response = includeSource
       ? await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,source_text,translated_text,translation_draft,translation_chunk_draft,translation_title,translation_progress,translation_error").eq("id", chapter.id).single()
       : await supabase.from("chapters").select("id,external_id,chapter_number,title,translation_status,translated_text").eq("id", chapter.id).single();
@@ -319,6 +360,7 @@ export function ReadingDesk({ initialChapterNumber = null, initialBookId = null 
     const next = {
       ...cached,
       ...(data as unknown as ChapterDetail),
+      ...(chapter.translation_status === "idle" ? { translated_text: null, translation_draft: null, translation_chunk_draft: null, translation_title: null } : {}),
       fetched_at: Date.now(),
       source_text: includeSource ? (data as unknown as ChapterDetail).source_text ?? cached?.source_text ?? null : cached?.source_text ?? null,
     } as ChapterDetail;
