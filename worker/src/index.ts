@@ -599,6 +599,7 @@ async function runCrawlQueue(env: Env) {
 
 async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
   let startUrl = job.start_url;
+  let latestSourceUrl: string | null = null;
   // Some mirrors occasionally omit chapter metadata while still serving a
   // valid body and next link. For sequential prefetch/backfill jobs we can
   // safely preserve a visible order from the last known chapter instead of
@@ -610,6 +611,7 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
   if ((job.kind === "prefetch" || job.kind === "backfill") && !startUrl) {
     const latest = await rest<{ source_url: string }[]>(env, `/rest/v1/chapters?book_id=eq.${job.book_id}&select=source_url&order=chapter_number.desc.nullslast&limit=1`);
     if (!latest[0]) throw new Error("Truyện chưa có chương để lấy tiếp.");
+    latestSourceUrl = latest[0].source_url;
     try {
       startUrl = (await crawlChapter(env, latest[0].source_url, latestNumber?.chapter_number ?? undefined)).nextUrl;
     } catch (primaryError) {
@@ -625,6 +627,13 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
   if ((job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null && isHongmengPiaotiaSource(startHost, startUrl)) {
     const selectedBackup = await selectFresherSource(env, inferredStartNumber, latestNumber?.chapter_number ?? null, job.id);
     if (selectedBackup) startUrl = selectedBackup;
+  }
+  if (!startUrl && (job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null && latestSourceUrl) {
+    const latestHost = safeHost(latestSourceUrl);
+    if (isHongmengPiaotiaSource(latestHost, latestSourceUrl) || latestHost === "www.85novel.com") {
+      const fresherUrl = await selectFresherSource(env, inferredStartNumber, latestNumber?.chapter_number ?? null, job.id);
+      if (fresherUrl) startUrl = fresherUrl;
+    }
   }
   // A null primary next link can still mean the mirror is behind another
   // verified source. Only mark the job done after the bounded source check.
@@ -1259,6 +1268,13 @@ async function selectFresherSource(env: Env, expectedNumber: number, primaryLate
     ]);
     const primaryLatestNumber = "latestNumber" in primary && typeof primary.latestNumber === "number" ? primary.latestNumber : primaryLatest ?? 0;
     const backupLatestNumber = "latestNumber" in backup && typeof backup.latestNumber === "number" ? backup.latestNumber : 0;
+    if (primaryLatestNumber > (primaryLatest ?? 0)) {
+      const primaryUrl = await piaotiaChapterUrl(env, expectedNumber);
+      if (primaryUrl) {
+        console.info("Hongmeng primary Piaotia source is ahead", { jobId, expectedNumber, primaryLatestNumber, backupLatestNumber, selectedHost: "www.piaotia.com" });
+        return primaryUrl;
+      }
+    }
     if (backupLatestNumber <= primaryLatestNumber) return null;
     const backupUrl = await backupChapterUrl(env, expectedNumber);
     if (!backupUrl) {
@@ -1275,6 +1291,10 @@ async function selectFresherSource(env: Env, expectedNumber: number, primaryLate
 
 async function backupChapterUrl(env: Env, number: number) {
   const payload = await requestCrawlBridge(env, new URLSearchParams({ backup: "hongmeng", number: String(number) }));
+  return "chapterUrl" in payload && typeof payload.chapterUrl === "string" ? payload.chapterUrl : null;
+}
+async function piaotiaChapterUrl(env: Env, number: number) {
+  const payload = await requestCrawlBridge(env, new URLSearchParams({ sourceChapter: "piaotia", number: String(number) }));
   return "chapterUrl" in payload && typeof payload.chapterUrl === "string" ? payload.chapterUrl : null;
 }
 

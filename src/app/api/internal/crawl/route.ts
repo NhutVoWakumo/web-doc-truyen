@@ -27,6 +27,11 @@ export async function GET(request: NextRequest) {
     if (request.nextUrl.searchParams.get("sourceLatest") === "piaotia") {
       return NextResponse.json(await lookupPiaotiaLatest(), { headers: { "cache-control": "no-store" } });
     }
+    if (request.nextUrl.searchParams.get("sourceChapter") === "piaotia") {
+      const number = Number(request.nextUrl.searchParams.get("number"));
+      if (!Number.isInteger(number) || number < 1) return NextResponse.json({ error: "Số chương Piaotia không hợp lệ." }, { status: 400 });
+      return NextResponse.json(await lookupPiaotiaLatest(number), { headers: { "cache-control": "no-store" } });
+    }
     const sourceUrl = new URL(request.nextUrl.searchParams.get("url") ?? "");
     if (!isSupportedSource(sourceUrl)) return NextResponse.json({ error: "Nguồn không được hỗ trợ." }, { status: 400 });
     const expectedNumberValue = Number(request.nextUrl.searchParams.get("expectedNumber"));
@@ -203,19 +208,35 @@ async function lookup85Novel(number: number | null) {
   return { latestNumber, chapterUrl: target.url, title: target.title };
 }
 
-async function lookupPiaotiaLatest() {
+async function lookupPiaotiaLatest(number: number | null = null) {
   const indexUrl = "https://www.piaotia.com/html/15/15390/";
   const attempts: CrawlAttempt[] = [];
   let html = (await fetchHtml(indexUrl, "piaotia-index", {}, attempts)).html;
   if (!html) html = (await fetchHtml(`https://r.jina.ai/http://www.piaotia.com/html/15/15390/`, "piaotia-index-proxy", { "x-return-format": "html" }, attempts)).html;
   if (!html) throw new CrawlBridgeError(`Không đọc được mục lục Piaotia: ${attempts.map(formatAttempt).join("; ")}`, attempts);
-  const numbers = [...html.matchAll(/第\s*(\d+)\s*章/g)].map((match) => Number(match[1])).filter(Number.isFinite);
-  if (!numbers.length) {
+  const $ = load(html);
+  const links = $("a[href]").toArray().map((element) => {
+    const anchor = $(element);
+    const title = clean(anchor.text());
+    const chapterNumber = Number(title.match(/第\s*(\d+)\s*章/)?.[1]);
+    let chapterUrl: URL;
+    try { chapterUrl = new URL(anchor.attr("href") ?? "", indexUrl); }
+    catch { return null; }
+    return { chapterNumber, title, chapterUrl };
+  }).filter((link): link is { chapterNumber: number; title: string; chapterUrl: URL } =>
+    Boolean(link && link.chapterNumber > 0 && link.chapterUrl.protocol === "https:" && PIAOTIA_HOSTS.has(link.chapterUrl.hostname) && /^\/html\/15\/15390\/\d+\.html$/.test(link.chapterUrl.pathname)),
+  );
+  const latestNumber = links.reduce((max, link) => Math.max(max, link.chapterNumber), 0);
+  if (!latestNumber) {
     const attempt: CrawlAttempt = { source: "piaotia-index", stage: "parse", host: "www.piaotia.com", path: "/html/15/15390/", durationMs: 0, error: "Mục lục không có số chương để so sánh" };
     attempts.push(attempt);
     throw new CrawlBridgeError("Không xác định được chương mới nhất trên Piaotia.", attempts);
   }
-  return { latestNumber: Math.max(...numbers) };
+  if (number == null) return { latestNumber };
+  const target = links.find((link) => link.chapterNumber === number);
+  return target
+    ? { latestNumber, chapterUrl: target.chapterUrl.toString(), title: target.title }
+    : { latestNumber, chapterUrl: null as string | null, error: `Piaotia hiện chưa liệt kê chương ${number}.`, diagnostics: attempts };
 }
 
 function parse85Novel(html: string, url: URL, metadata: { latestNumber: number; chapterUrl?: string; title?: string } | null): CrawledChapter | null {
