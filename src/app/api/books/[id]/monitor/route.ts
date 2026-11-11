@@ -36,7 +36,7 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
     const [chaptersResult, jobsResult, crawlResult, usageResult, memoryResult, chunkResult] = await Promise.all([
       database.from("chapters").select("id,chapter_number,title,translation_status,translation_progress,translation_error,translation_cursor").eq("book_id", id).order("chapter_number"),
       database.from("translation_jobs").select("id,chapter_id,status,attempts,next_run_at,locked_at,error_message,created_at,finished_at,chapters!inner(book_id,chapter_number,title)").eq("chapters.book_id", id).order("created_at", { ascending: false }).limit(20),
-      database.from("crawl_jobs").select("id,status,kind,source,attempts,next_run_at,locked_at,error_message,created_at,finished_at").eq("book_id", id).order("created_at", { ascending: false }).limit(10),
+      database.from("crawl_jobs").select("id,status,kind,source,attempts,next_run_at,locked_at,error_message,chapters_added,created_at,finished_at").eq("book_id", id).order("created_at", { ascending: false }).limit(10),
       database.from("ai_daily_usage").select("request_count,input_chars,prompt_tokens,completion_tokens,total_tokens,token_usage_request_count").eq("owner_id", user.id).eq("usage_date", vietnamToday()).maybeSingle(),
       database.from("translation_memory_terms").select("source_term", { count: "exact", head: true }).eq("book_id", id),
       database.from("translation_chunks").select("status,attempts,locked_at,error_message,chapters!inner(book_id)").eq("chapters.book_id", id),
