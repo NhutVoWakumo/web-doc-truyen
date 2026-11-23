@@ -1066,36 +1066,57 @@ async function loadProviderConfigs(env: Env, ownerId: string, legacyModel: strin
   return [{ baseUrl: env.AI_BASE_URL, apiKey: env.AI_API_KEY, model: legacyModel }];
 }
 
+function isOpenRouterBaseUrl(baseUrl: string) {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
 async function openTranslationStream(providers: ProviderConfig[], payload: Record<string, unknown>) {
   let lastError = "Không thể kết nối provider.";
   for (const provider of providers) {
     const endpoint = `${provider.baseUrl.replace(/\/$/, "")}/chat/completions`;
     const headers = { "content-type": "application/json", authorization: `Bearer ${provider.apiKey}` };
-    let withUsage: Response;
+    const openRouter = isOpenRouterBaseUrl(provider.baseUrl);
+    const baseMaxTokens = typeof payload.max_completion_tokens === "number" ? payload.max_completion_tokens : 560;
+    const basePayload: Record<string, unknown> = openRouter
+      ? { ...payload, max_completion_tokens: Math.max(baseMaxTokens, 1800), reasoning: { effort: "none" } }
+      : payload;
+    let response: Response;
     try {
-      withUsage = await fetchWithStreamStartDeadline(endpoint, headers, { ...payload, model: provider.model, stream_options: { include_usage: true } });
+      response = await fetchWithStreamStartDeadline(endpoint, headers, { ...basePayload, model: provider.model, stream_options: { include_usage: true } });
     } catch {
       // No HTTP response means no stream and no prose was produced; the next
       // configured provider is therefore safe to try.
       lastError = "Provider không phản hồi trước khi bắt đầu stream.";
       continue;
     }
-    if (withUsage.ok) return withUsage;
-    lastError = `AI provider HTTP ${withUsage.status}.`;
+    if (response.ok) return response;
+    lastError = `AI provider HTTP ${response.status}.`;
     // Fallback only before a stream exists: no duplicate partial prose/token.
-    if (withUsage.status === 408 || withUsage.status === 429 || withUsage.status >= 500) continue;
-    const errorText = await withUsage.text();
-    if (withUsage.status === 400 && /stream_options|include_usage/i.test(errorText)) {
-      let fallback: Response;
-      try {
-        fallback = await fetchWithStreamStartDeadline(endpoint, headers, { ...payload, model: provider.model });
-      } catch {
-        lastError = "Provider không phản hồi trước khi bắt đầu stream.";
-        continue;
+    if (response.status === 408 || response.status === 429 || response.status >= 500) continue;
+    if (response.status === 400) {
+      const errorText = await response.text();
+      const dropStreamOptions = /stream_options|include_usage/i.test(errorText);
+      const dropReasoning = openRouter && /reasoning|effort/i.test(errorText);
+      if (dropStreamOptions || dropReasoning) {
+        const retryPayload: Record<string, unknown> = { ...basePayload, model: provider.model };
+        if (!dropStreamOptions) retryPayload.stream_options = { include_usage: true };
+        if (dropReasoning) delete retryPayload.reasoning;
+        let fallback: Response;
+        try {
+          fallback = await fetchWithStreamStartDeadline(endpoint, headers, retryPayload);
+        } catch {
+          lastError = "Provider không phản hồi trước khi bắt đầu stream.";
+          continue;
+        }
+        if (fallback.ok) return fallback;
+        lastError = `AI provider HTTP ${fallback.status}.`;
+        if (fallback.status === 408 || fallback.status === 429 || fallback.status >= 500) continue;
       }
-      if (fallback.ok) return fallback;
-      lastError = `AI provider HTTP ${fallback.status}.`;
-      if (fallback.status === 408 || fallback.status === 429 || fallback.status >= 500) continue;
     }
     throw new Error(lastError);
   }
@@ -1115,14 +1136,55 @@ async function fetchWithStreamStartDeadline(endpoint: string, headers: Record<st
   }
 }
 
+function extractTextContent(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && "text" in part && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .join("");
+  }
+  return "";
+}
+
 async function readOpenAIStream(response: Response, onProgress: (partial: string) => Promise<void>, onHeartbeat: () => Promise<void>) {
   if (!response.body) throw new Error("AI provider không trả stream bản dịch.");
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    const payload = await response.json().catch(() => null) as {
+      choices?: Array<{ message?: { content?: unknown }; text?: unknown; finish_reason?: string | null }>;
+      usage?: TokenUsage | null;
+      error?: { message?: string } | string;
+    } | null;
+    if (payload?.error) {
+      const msg = typeof payload.error === "string" ? payload.error : payload.error.message ?? JSON.stringify(payload.error);
+      throw new Error(`AI provider trả lỗi: ${msg}`);
+    }
+    const choice = payload?.choices?.[0];
+    const content = extractTextContent(choice?.message?.content) || (typeof choice?.text === "string" ? choice.text : "");
+    if (!content) {
+      throw new Error(`AI provider không trả nội dung${choice?.finish_reason ? ` (finish_reason: ${choice.finish_reason})` : ""}.`);
+    }
+    await onProgress(content);
+    return { content, usage: normalizeTokenUsage(payload?.usage ?? null) };
+  }
+
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let rawFallback = "";
+  let sawSseData = false;
   let content = "";
   let receivedFirstToken = false;
   let usage: TokenUsage | null = null;
+  let finishReason: string | null = null;
+  let reasoningChars = 0;
+  let providerError: string | null = null;
   let lastReported = 0;
   let tokenSinceHeartbeat = false;
   let lastHeartbeatAt = 0;
@@ -1131,20 +1193,46 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     try {
       return await Promise.race([
         reader.read(),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("AI stream không có token mới quá 20 giây.")), AI_STREAM_IDLE_TIMEOUT_MS); }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("AI stream không có token mới quá 45 giây.")), AI_STREAM_IDLE_TIMEOUT_MS); }),
       ]);
     } finally {
       if (timer) clearTimeout(timer);
     }
   };
   const consume = (line: string) => {
+    if (line.startsWith(":")) {
+      // SSE keepalive comment (e.g. OpenRouter's `: OPENROUTER PROCESSING`).
+      tokenSinceHeartbeat = true;
+      return false;
+    }
     if (!line.startsWith("data:")) return false;
+    sawSseData = true;
     const data = line.slice(5).trim();
     if (!data || data === "[DONE]") return data === "[DONE]";
     try {
-      const chunk = JSON.parse(data) as { choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>; usage?: TokenUsage | null };
+      const chunk = JSON.parse(data) as {
+        choices?: Array<{
+          delta?: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown };
+          message?: { content?: unknown };
+          text?: unknown;
+          finish_reason?: string | null;
+        }>;
+        usage?: TokenUsage | null;
+        error?: { message?: string } | string;
+      };
+      if (chunk.error) {
+        providerError = typeof chunk.error === "string" ? chunk.error : chunk.error.message ?? JSON.stringify(chunk.error);
+        return true;
+      }
       const choice = chunk.choices?.[0];
-      const delta = choice?.delta?.content ?? "";
+      const delta = extractTextContent(choice?.delta?.content)
+        || extractTextContent(choice?.message?.content)
+        || (typeof choice?.text === "string" ? choice.text : "");
+      const reasoning = extractTextContent(choice?.delta?.reasoning) || extractTextContent(choice?.delta?.reasoning_content);
+      if (reasoning) {
+        reasoningChars += reasoning.length;
+        tokenSinceHeartbeat = true;
+      }
       if (delta && !receivedFirstToken) {
         receivedFirstToken = true;
         console.info("AI stream received first token");
@@ -1152,6 +1240,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
       content += delta;
       if (delta) tokenSinceHeartbeat = true;
       if (chunk.usage) usage = chunk.usage;
+      if (choice?.finish_reason) finishReason = choice.finish_reason;
       return Boolean(choice?.finish_reason);
     } catch {
       // Ignore provider keepalives or non-JSON SSE metadata; valid content
@@ -1169,7 +1258,9 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
       throw error;
     }
     const { done, value } = packet;
-    buffer += decoder.decode(value, { stream: !done });
+    const decoded = decoder.decode(value, { stream: !done });
+    if (!sawSseData && rawFallback.length < 16_384) rawFallback += decoded;
+    buffer += decoded;
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? "";
     for (const line of lines) finished = consume(line) || finished;
@@ -1188,8 +1279,36 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     }
   }
   if (buffer) consume(buffer);
+  if (!sawSseData && !content && rawFallback.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawFallback) as {
+        choices?: Array<{ message?: { content?: unknown }; text?: unknown; finish_reason?: string | null }>;
+        usage?: TokenUsage | null;
+        error?: { message?: string } | string;
+      };
+      if (parsed.error) {
+        providerError = typeof parsed.error === "string" ? parsed.error : parsed.error.message ?? JSON.stringify(parsed.error);
+      } else {
+        const choice = parsed.choices?.[0];
+        content = extractTextContent(choice?.message?.content) || (typeof choice?.text === "string" ? choice.text : "");
+        if (parsed.usage) usage = parsed.usage;
+        if (choice?.finish_reason) finishReason = choice.finish_reason;
+      }
+    } catch {
+      // Fall through to diagnostic error below.
+    }
+  }
   if (content.length > lastReported) await onProgress(content);
-  if (!content) throw new Error("AI provider không trả nội dung stream.");
+  if (providerError && !content) throw new Error(`AI provider trả lỗi trong stream: ${providerError}`);
+  if (!content) {
+    if (reasoningChars > 0 && finishReason === "length") {
+      throw new Error(`AI provider dùng hết giới hạn token cho reasoning (${reasoningChars} ký tự) trước khi xuất bản dịch.`);
+    }
+    if (finishReason === "content_filter") {
+      throw new Error("AI provider chặn nội dung chương này (content_filter).");
+    }
+    throw new Error(`AI provider không trả nội dung stream${finishReason ? ` (finish_reason: ${finishReason})` : ""}${reasoningChars > 0 ? ` [reasoning: ${reasoningChars} ký tự]` : ""}.`);
+  }
   return { content, usage: normalizeTokenUsage(usage) };
 }
 
