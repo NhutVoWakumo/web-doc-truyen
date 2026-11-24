@@ -205,22 +205,21 @@ function parseStreamingTranslation(value: string) {
   // Do not require perfectly formatted JSON to hide an in-progress metadata
   // line from streaming drafts. Only a completed JSON array is persisted as
   // memory candidates below.
-  const memoryPrefix = remaining.match(/^(?:\r?\n)*MEMORY\s*:\s*/i);
-  let memoryLine: string | undefined;
-  if (memoryPrefix) {
+  const memories: TranslationMemoryCandidate[] = [];
+  let memoryPrefix: RegExpMatchArray | null;
+  while ((memoryPrefix = remaining.match(/^(?:\r?\n)*MEMORY\s*:\s*/i))) {
     const start = memoryPrefix[0].length;
     if (remaining[start] === "[") {
       const end = jsonArrayEnd(remaining, start);
       if (end < 0) return { title, content: "", memories: [] as TranslationMemoryCandidate[] };
-      memoryLine = remaining.slice(start, end);
+      memories.push(...parseMemoryCandidates(remaining.slice(start, end)));
       remaining = remaining.slice(end);
     } else {
       remaining = remaining.slice(start).replace(/^[^\r\n]*(?:\r?\n|$)/, "");
     }
   }
-  const memories = parseMemoryCandidates(memoryLine);
   const content = remaining.trim();
-  return { title, content, memories };
+  return { title, content, memories: memories.slice(0, 5) };
 }
 
 function parseMemoryCandidates(value: string | undefined): TranslationMemoryCandidate[] {
