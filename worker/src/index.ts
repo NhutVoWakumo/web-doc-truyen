@@ -142,7 +142,14 @@ function residualHanziSpans(title: string, content: string) {
 function applyResidualHanziFixes(title: string, content: string, spans: ReturnType<typeof residualHanziSpans>, response: string) {
   const normalized = response.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
   let replacements: unknown;
-  try { replacements = JSON.parse(normalized); } catch { throw new Error("AI trả bản vá chữ Hán không đúng định dạng. Checkpoint được giữ để thử lại thủ công."); }
+  try { replacements = JSON.parse(normalized); } catch {
+    // Some providers surround an otherwise valid JSON array with commentary.
+    // Extract only a balanced JSON array; the strict checks below still apply.
+    const start = normalized.indexOf("[");
+    const end = start < 0 ? -1 : jsonArrayEnd(normalized, start);
+    try { replacements = end < 0 ? null : JSON.parse(normalized.slice(start, end)); } catch { replacements = null; }
+    if (!replacements) throw new Error("AI trả bản vá chữ Hán không đúng định dạng. Checkpoint được giữ; lần thử tiếp sẽ dịch lại phần chưa hoàn tất.");
+  }
   if (!Array.isArray(replacements) || replacements.length !== spans.length || replacements.some((value) => typeof value !== "string" || !value.trim() || hasHanzi(value) || value.length > 80)) {
     throw new Error("AI chưa sửa hết các cụm chữ Hán. Checkpoint được giữ để thử lại thủ công.");
   }
@@ -165,7 +172,24 @@ function applyResidualHanziFixes(title: string, content: string, spans: ReturnTy
 }
 
 function validateTitle(title: string) {
-  if (!title || hasHanzi(title)) throw new Error("AI trả tiêu đề chưa hợp lệ. Checkpoint không được lưu.");
+  if (!title || hasHanzi(title) || /(?:MEMORY\s*:|"source"\s*:|"translation"\s*:)/i.test(title)) throw new Error("AI trả tiêu đề chưa hợp lệ. Checkpoint không được lưu.");
+}
+
+// Find the end of a JSON array without mistaking brackets inside JSON strings
+// for structure. -1 means incomplete or malformed and must not be displayed.
+function jsonArrayEnd(value: string, start: number) {
+  let depth = 0, quoted = false, escaped = false;
+  for (let i = start; i < value.length; i++) {
+    const char = value[i];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === "[") depth++;
+    else if (char === "]" && --depth === 0) return i + 1;
+  }
+  return -1;
 }
 
 function parseStreamingTranslation(value: string) {
@@ -176,15 +200,24 @@ function parseStreamingTranslation(value: string) {
   // then tripped the content validator and needlessly failed the checkpoint.
   let remaining = normalized;
   const titleMatch = remaining.match(/^TITLE\s*:\s*(.+?)(?:\r?\n|$)/i);
-  const title = titleMatch?.[1]?.trim() ?? "";
+  const title = titleMatch?.[1]?.trim().replace(/^<([^<>\n]+)>$/, "$1").trim() ?? "";
   if (titleMatch) remaining = remaining.slice(titleMatch[0].length);
   // Do not require perfectly formatted JSON to hide an in-progress metadata
   // line from streaming drafts. Only a completed JSON array is persisted as
   // memory candidates below.
-  const memoryMatch = remaining.match(/^(?:\r?\n)*MEMORY\s*:\s*(\[[^\r\n]*\])\s*(?:\r?\n|$)/i);
-  const memoryLine = memoryMatch?.[1];
-  if (memoryMatch) remaining = remaining.slice(memoryMatch[0].length);
-  else remaining = remaining.replace(/^(?:\r?\n)*MEMORY\s*:[^\r\n]*(?:\r?\n|$)/i, "");
+  const memoryPrefix = remaining.match(/^(?:\r?\n)*MEMORY\s*:\s*/i);
+  let memoryLine: string | undefined;
+  if (memoryPrefix) {
+    const start = memoryPrefix[0].length;
+    if (remaining[start] === "[") {
+      const end = jsonArrayEnd(remaining, start);
+      if (end < 0) return { title, content: "", memories: [] as TranslationMemoryCandidate[] };
+      memoryLine = remaining.slice(start, end);
+      remaining = remaining.slice(end);
+    } else {
+      remaining = remaining.slice(start).replace(/^[^\r\n]*(?:\r?\n|$)/, "");
+    }
+  }
   const memories = parseMemoryCandidates(memoryLine);
   const content = remaining.trim();
   return { title, content, memories };
@@ -759,7 +792,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // A nearly complete draft needs only the remaining Hanzi phrases repaired;
   // sending the whole source and draft again was expensive and often copied
   // the same stray characters verbatim on every retry.
-  const repairInstruction = isRepair && repairSpans.length > 0 && repairSpans.length <= 12
+  const repairInstruction = isRepair && repairAttemptsUsed < 2 && repairSpans.length > 0 && repairSpans.length <= 12
     ? `Dịch CHỈ các cụm chữ Hán sau sang tiếng Việt tự nhiên theo ngữ cảnh. Trả đúng một JSON array gồm ${repairSpans.length} chuỗi tiếng Việt cùng thứ tự, không Markdown, không giải thích, không chữ Hán.\n${repairSpans.map((span, index) => `${index + 1}. ${span.source} | ${span.context}`).join("\n")}`
     : null;
   const budgetInput = repairInstruction?.length ?? (isRepair ? savedRepairDraft!.length + sourceChunk.length : sourceChunk.length);
@@ -821,13 +854,24 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   const raw = streamed.content;
   if (streamed.usage) await recordTokenUsage(env, book.owner_id, streamed.usage);
   if (!raw) throw new Error("AI provider không trả bản dịch.");
-  const checkpoint = repairInstruction && repairDraft
-    ? { ...applyResidualHanziFixes(repairDraft.title, repairDraft.content, repairSpans, raw), memories: repairDraft.memories }
-    : parseStreamingTranslation(raw);
+  let checkpoint: ReturnType<typeof parseStreamingTranslation>;
+  try {
+    checkpoint = repairInstruction && repairDraft
+      ? { ...applyResidualHanziFixes(repairDraft.title, repairDraft.content, repairSpans, raw), memories: repairDraft.memories }
+      : parseStreamingTranslation(raw);
+  } catch (error) {
+    if (repairInstruction) {
+      // Do not retry an identical malformed patch forever. Keep the paid draft
+      // and all completed slices, but use full-slice repair on manual retry.
+      await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_repair_attempts: 2 }) });
+    }
+    throw error;
+  }
   // Preserve resilience with providers that occasionally omit optional
   // metadata on a continuation; an omitted MEMORY must not discard prose.
-  const parsed = cursor === 0 ? checkpoint : { title: chapter.translation_title ?? "", content: checkpoint.content || raw.trim(), memories: checkpoint.memories };
+  const parsed = cursor === 0 ? checkpoint : { title: chapter.translation_title ?? "", content: checkpoint.content, memories: checkpoint.memories };
   if (!parsed.content) throw new Error("AI trả thiếu nội dung bản dịch.");
+  if (/^(?:MEMORY\s*:|\[\s*\{\s*"(?:source|translation|kind)"\s*:)/im.test(parsed.content)) throw new Error("AI trả metadata lẫn trong nội dung; checkpoint không được lưu.");
   // Never turn a truncated answer into a repair seed. Repairing only a short
   // answer deterministically preserves the omission and wastes the next paid
   // request; a manual retry must instead start from this source checkpoint.

@@ -99,6 +99,15 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     if (recoverableJobs.length) {
       const recoveredIds = recoverableJobs.map((job) => job.id);
       const recoveredChapterIds = recoverableJobs.map((job) => job.chapter_id);
+      // Older failed patch jobs otherwise repeat the same malformed JSON
+      // request on every manual retry. Keep the saved draft and let the Worker
+      // repair the whole unfinished slice instead of repeating that request.
+      const { error: repairModeError } = await database.from("chapters")
+        .update({ translation_repair_attempts: 2 })
+        .in("id", recoveredChapterIds)
+        .ilike("translation_error", "%bản vá chữ Hán không đúng định dạng%")
+        .is("translated_text", null);
+      if (repairModeError) throw repairModeError;
       const { error: recoverError } = await database.from("translation_jobs").update({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, finished_at: null, error_message: null }).in("id", recoveredIds);
       if (recoverError) throw recoverError;
       const { error: chapterRecoverError } = await database.from("chapters").update({ translation_status: "queued", translation_error: null, translation_chunk_draft: null }).in("id", recoveredChapterIds).is("translated_text", null);
