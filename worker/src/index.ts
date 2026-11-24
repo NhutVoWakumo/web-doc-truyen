@@ -860,9 +860,12 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
       : parseStreamingTranslation(raw);
   } catch (error) {
     if (repairInstruction) {
-      // Do not retry an identical malformed patch forever. Keep the paid draft
-      // and all completed slices, but use full-slice repair on manual retry.
+      // One bounded fallback: if the provider cannot produce the patch JSON,
+      // keep the paid draft and retry this checkpoint once as a full rewrite.
+      // It still goes through the same daily budget reservation on the next run.
       await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_repair_attempts: 2 }) });
+      await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, error_message: null }) });
+      return true;
     }
     throw error;
   }
@@ -885,6 +888,12 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
     await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", attempts: 0, next_run_at: new Date().toISOString(), locked_at: null, error_message: null }) });
     console.info("Translation checkpoint queued for Hanzi repair", { jobId: job.id, chapterId: chapter.id, cursor, repairAttempts });
     return true;
+  }
+  if (hasResidualHanzi && isRepair) {
+    // A failed rewrite must not poison every subsequent manual retry with the
+    // same draft. Drop only this unfinished seed; completed checkpoints stay.
+    await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_raw_draft: null, translation_repair_attempts: 0, translation_chunk_draft: null }) });
+    throw new NonRetriableError("AI vẫn để sót chữ Hán sau khi sửa. Đã giữ các checkpoint hoàn tất; bấm thử lại để dịch mới phần còn lỗi.");
   }
   if (cursor === 0) validateTitle(parsed.title);
   validateContent(parsed.content, sourceChunk);
