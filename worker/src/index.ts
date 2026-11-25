@@ -648,21 +648,20 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
       startUrl = (await crawlChapter(env, latest[0].source_url, latestNumber?.chapter_number ?? undefined)).nextUrl;
     } catch (primaryError) {
       const expectedNumber = inferredStartNumber;
-      if (expectedNumber == null || !isHongmengPiaotiaSource(safeHost(latest[0].source_url), latest[0].source_url)) throw primaryError;
-      const backupUrl = await backupChapterUrl(env, expectedNumber).catch(() => null);
+      if (expectedNumber == null || !isHongmengSource(latest[0].source_url)) throw primaryError;
+      const backupUrl = await selectFresherSource(env, expectedNumber, latestNumber?.chapter_number ?? null, job.id).catch(() => null)
+        ?? await backupChapterUrl(env, expectedNumber).catch(() => null);
       if (!backupUrl) throw new CrawlFailure(`Không đọc được chương mốc từ nguồn chính ${safeHost(latest[0].source_url)} và backup chưa có chương ${expectedNumber}: ${safeCrawlError(primaryError)}`, crawlDiagnostics(primaryError));
       console.warn("Primary latest-page fetch failed; resuming from verified Hongmeng backup", { jobId: job.id, chapterNumber: expectedNumber, primaryHost: safeHost(latest[0].source_url), backupHost: "www.85novel.com", error: safeCrawlError(primaryError) });
       startUrl = backupUrl;
     }
   }
-  const startHost = startUrl ? safeHost(startUrl) : "";
-  if ((job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null && isHongmengPiaotiaSource(startHost, startUrl)) {
+  if ((job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null && (isHongmengSource(startUrl) || isHongmengSource(latestSourceUrl))) {
     const selectedBackup = await selectFresherSource(env, inferredStartNumber, latestNumber?.chapter_number ?? null, job.id);
     if (selectedBackup) startUrl = selectedBackup;
   }
   if (!startUrl && (job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null && latestSourceUrl) {
-    const latestHost = safeHost(latestSourceUrl);
-    if (isHongmengPiaotiaSource(latestHost, latestSourceUrl) || latestHost === "www.85novel.com") {
+    if (isHongmengSource(latestSourceUrl)) {
       const fresherUrl = await selectFresherSource(env, inferredStartNumber, latestNumber?.chapter_number ?? null, job.id);
       if (fresherUrl) startUrl = fresherUrl;
     }
@@ -685,7 +684,7 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
     // Piaotia's final chapter links back to its directory index rather than
     // omitting the next link. That is a successful source frontier, not a
     // malformed chapter and must not roll back the valid pages before it.
-    if (isPiaotiaDirectoryUrl(next)) {
+    if (isPiaotiaDirectoryUrl(next) || isXswDirectoryUrl(next)) {
       next = null;
       break;
     }
@@ -1412,7 +1411,7 @@ async function crawlChapter(env: Env, sourceUrl: string, expectedNumber?: number
   const chapter = payload as unknown as Omit<Chapter, "contentHash">;
   // 85novel is the Hongmeng backup. Short partial DOM subtrees can contain
   // 500+ characters and previously passed validation as complete chapters.
-  const minChapterChars = is85Novel || isHongmengPiaotiaSource(url.hostname, url.toString()) ? 1_200 : 80;
+  const minChapterChars = is85Novel || isHongmengPiaotiaSource(url.hostname, url.toString()) || isHongmengXswSource(url.toString()) ? 1_200 : 80;
   if (!chapter.number || !/^第\s*\d+\s*章/.test(chapter.title) || chapter.sourceText.trim().length < minChapterChars) {
     throw new CrawlFailure(`Dữ liệu chương không đạt kiểm tra chất lượng: title=${chapter.title.slice(0, 80)}, number=${chapter.number ?? "null"}, chars=${chapter.sourceText.length}.`, []);
   }
@@ -1426,7 +1425,7 @@ async function crawlWithBackup(env: Env, sourceUrl: string, expectedNumber: numb
     return primary;
   } catch (primaryError) {
     const host = safeHost(sourceUrl);
-    const isHongmengPrimary = isHongmengPiaotiaSource(host, sourceUrl);
+    const isHongmengPrimary = isHongmengPiaotiaSource(host, sourceUrl) || isHongmengXswSource(sourceUrl);
     if (!isHongmengPrimary || expectedNumber == null) throw primaryError;
     let backupUrl: string | null;
     try { backupUrl = await backupChapterUrl(env, expectedNumber); }
@@ -1444,6 +1443,10 @@ async function crawlWithBackup(env: Env, sourceUrl: string, expectedNumber: numb
 }
 
 async function selectFresherSource(env: Env, expectedNumber: number, primaryLatest: number | null, jobId: string) {
+  const xsw = await requestCrawlBridge(env, new URLSearchParams({ sourceChapter: "xsw", number: String(expectedNumber) })).catch((error) => {
+    console.warn("Hongmeng XSW lookup failed", { jobId, error: safeCrawlError(error) });
+    return null;
+  });
   try {
     const [primary, backup] = await Promise.all([
       requestCrawlBridge(env, new URLSearchParams({ sourceLatest: "piaotia" })),
@@ -1451,6 +1454,11 @@ async function selectFresherSource(env: Env, expectedNumber: number, primaryLate
     ]);
     const primaryLatestNumber = "latestNumber" in primary && typeof primary.latestNumber === "number" ? primary.latestNumber : primaryLatest ?? 0;
     const backupLatestNumber = "latestNumber" in backup && typeof backup.latestNumber === "number" ? backup.latestNumber : 0;
+    const xswLatest = xsw && typeof xsw.latestNumber === "number" ? xsw.latestNumber : 0;
+    if (xswLatest >= Math.max(primaryLatestNumber, backupLatestNumber) && xswLatest >= expectedNumber && typeof xsw?.chapterUrl === "string") {
+      console.info("Hongmeng freshness check selected XSW", { jobId, expectedNumber, xswLatest, primaryLatestNumber, backupLatestNumber });
+      return xsw.chapterUrl;
+    }
     if (primaryLatestNumber > (primaryLatest ?? 0)) {
       const primaryUrl = await piaotiaChapterUrl(env, expectedNumber);
       if (primaryUrl) {
@@ -1468,7 +1476,7 @@ async function selectFresherSource(env: Env, expectedNumber: number, primaryLate
     return backupUrl;
   } catch (error) {
     console.warn("Hongmeng source freshness comparison failed; keeping primary", { jobId, expectedNumber, error: safeCrawlError(error) });
-    return null;
+    return typeof xsw?.latestNumber === "number" && xsw.latestNumber >= expectedNumber && typeof xsw.chapterUrl === "string" ? xsw.chapterUrl : null;
   }
 }
 
@@ -1500,6 +1508,15 @@ async function requestCrawlBridge(env: Env, params: URLSearchParams): Promise<Re
 
 function isHongmengPiaotiaSource(host: string, sourceUrl: string | null) {
   return ["www.piaotia.com", "piaotia.com"].includes(host) && Boolean(sourceUrl && /\/html\/15\/15390\//.test(sourceUrl));
+}
+function isHongmengXswSource(value: string | null) {
+  try { const url = new URL(value ?? ""); return url.protocol === "https:" && ["m.xsw.tw", "www.xsw.tw"].includes(url.hostname) && /^\/1713265\/\d+\.html$/.test(url.pathname); } catch { return false; }
+}
+function isXswDirectoryUrl(value: string) {
+  try { const url = new URL(value); return url.protocol === "https:" && ["m.xsw.tw", "www.xsw.tw"].includes(url.hostname) && /^\/1713265\/(?:page-\d+(?:-1)?\.html)?$/.test(url.pathname); } catch { return false; }
+}
+function isHongmengSource(value: string | null) {
+  return isHongmengXswSource(value) || isHongmengPiaotiaSource(safeHost(value), value) || (safeHost(value) === "www.85novel.com" && Boolean(value && /\/book\/2500946\/\d+\.html$/.test(new URL(value).pathname)));
 }
 function safeHost(value: string | null) { try { return value ? new URL(value).hostname : ""; } catch { return "invalid-url"; } }
 function crawlDiagnostics(error: unknown) { return error instanceof CrawlFailure ? error.diagnostics : []; }

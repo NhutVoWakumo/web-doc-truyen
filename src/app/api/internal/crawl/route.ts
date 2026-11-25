@@ -8,6 +8,7 @@ class CrawlBridgeError extends Error {
   constructor(message: string, readonly attempts: CrawlAttempt[]) { super(message); }
 }
 const XSW_HOSTS = new Set(["m.xsw.tw", "www.xsw.tw"]);
+const HONGMENG_XSW_INDEX = "https://m.xsw.tw/1713265/page-1-1.html";
 const PIAOTIA_HOSTS = new Set(["www.piaotia.com", "piaotia.com"]);
 const BACKUP_HOST = "www.85novel.com";
 const BACKUP_INDEX_URL = `https://${BACKUP_HOST}/book/2500946.html`;
@@ -17,6 +18,11 @@ export async function GET(request: NextRequest) {
   const secret = process.env.CRAWL_BRIDGE_SECRET;
   if (!secret || request.headers.get("x-crawl-bridge-secret") !== secret) return NextResponse.json({ error: "Not found" }, { status: 404 });
   try {
+    if (request.nextUrl.searchParams.get("sourceLatest") === "xsw" || request.nextUrl.searchParams.get("sourceChapter") === "xsw") {
+      const number = request.nextUrl.searchParams.get("sourceChapter") === "xsw" ? Number(request.nextUrl.searchParams.get("number")) : null;
+      if (number !== null && (!Number.isInteger(number) || number < 1)) return NextResponse.json({ error: "Số chương XSW không hợp lệ." }, { status: 400 });
+      return NextResponse.json(await lookupHongmengXsw(number), { headers: { "cache-control": "no-store" } });
+    }
     const backupRequest = request.nextUrl.searchParams.get("backup");
     if (backupRequest === "hongmeng") {
       const latest = request.nextUrl.searchParams.get("latest") === "1";
@@ -44,6 +50,37 @@ export async function GET(request: NextRequest) {
     const status = attempts.some(isTransientAttempt) ? 502 : 422;
     return NextResponse.json({ error: message, diagnostics: attempts }, { status, headers: { "cache-control": "no-store" } });
   }
+}
+
+async function lookupHongmengXsw(number: number | null) {
+  const attempts: CrawlAttempt[] = [];
+  async function readIndex(page: number) {
+    const url = page === 1 ? HONGMENG_XSW_INDEX : `https://m.xsw.tw/1713265/page-${page}-1.html`;
+    let result = await fetchHtml(url, "xsw-index", {}, attempts);
+    if (!result.html) result = await fetchHtml(`https://r.jina.ai/http://m.xsw.tw/1713265/page-${page}-1.html`, "xsw-index-proxy", { "x-return-format": "html" }, attempts);
+    if (!result.html) throw new CrawlBridgeError(`Không đọc được mục lục XSW: ${attempts.map(formatAttempt).join("; ")}`, attempts);
+    const $ = load(result.html);
+    if (!/鴻蒙霸體訣|鸿蒙霸体诀/.test($("title").text() + $("h1").text())) throw new CrawlBridgeError("Mục lục XSW không khớp tên truyện.", attempts);
+    const links = $("a[href]").toArray().flatMap((element) => {
+      const title = $(element).text().trim();
+      const chapterNumber = Number(title.match(/^第\s*(\d+)\s*章/)?.[1]);
+      let target: URL;
+      try { target = new URL($(element).attr("href") ?? "", url); } catch { return []; }
+      return chapterNumber > 0 && target.protocol === "https:" && XSW_HOSTS.has(target.hostname) && /^\/1713265\/\d+\.html$/.test(target.pathname)
+        ? [{ chapterNumber, title, url: target.toString() }] : [];
+    });
+    if (!links.length) throw new CrawlBridgeError("Mục lục XSW không có danh sách chương hợp lệ.", attempts);
+    return links;
+  }
+  const firstPage = await readIndex(1);
+  const latestNumber = Math.max(...firstPage.map((entry) => entry.chapterNumber));
+  if (number === null) return { latestNumber };
+  if (number > latestNumber) return { latestNumber, chapterUrl: null };
+  const page = Math.floor((latestNumber - number) / 20) + 1;
+  if (page > 500) throw new CrawlBridgeError("Trang mục lục XSW vượt giới hạn tra cứu.", attempts);
+  const entries = page === 1 ? firstPage : await readIndex(page);
+  const match = entries.find((entry) => entry.chapterNumber === number);
+  return { latestNumber, chapterUrl: match?.url ?? null, title: match?.title ?? null };
 }
 
 async function crawl(url: URL, expectedNumber: number | null): Promise<CrawledChapter> {
