@@ -122,6 +122,14 @@ function isTranslationTooShort(content: string, sourceText: string) {
 function validateContent(content: string, sourceText: string) {
   if (hanzi.test(content)) throw new Error("AI còn để sót chữ Hán trong bản dịch. Checkpoint không được lưu.");
   if (isTranslationTooShort(content, sourceText)) throw new Error("Bản dịch ngắn bất thường, có thể đã bị lược đoạn. Checkpoint không được lưu.");
+  // Only flag an unfinished Vietnamese sentence when the original slice
+  // itself ends at a sentence boundary. Some source slices legitimately end
+  // mid-sentence (the hard 500-character boundary), so do not reject those.
+  const original = sourceText.trim().replace(/[”’」』》）)\]]+$/u, "");
+  const translated = content.trim().replace(/[”’」』》）)\]"']+$/u, "");
+  if (content.length >= 200 && /[。！？.!?…]$/u.test(original) && !/[.!?…:;。！？]$/u.test(translated)) {
+    throw new NonRetriableError("Bản dịch có dấu hiệu bị cắt giữa câu; checkpoint chưa được lưu. Hãy thử lại phần này.");
+  }
 }
 
 function hasHanzi(value: string) { return hanzi.test(value); }
@@ -851,6 +859,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   console.info("Translation checkpoint stream completed", { jobId: job.id, chapterId: chapter.id, cursor, outputChars: streamed.content.length });
   const raw = streamed.content;
   if (streamed.usage) await recordTokenUsage(env, book.owner_id, streamed.usage);
+  if (streamed.incompleteReason) throw new NonRetriableError(`${streamed.incompleteReason} Checkpoint chưa được lưu; hãy thử lại phần này.`);
   if (!raw) throw new Error("AI provider không trả bản dịch.");
   let checkpoint: ReturnType<typeof parseStreamingTranslation>;
   try {
@@ -1222,7 +1231,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
       throw new Error(`AI provider không trả nội dung${choice?.finish_reason ? ` (finish_reason: ${choice.finish_reason})` : ""}.`);
     }
     await onProgress(content);
-    return { content, usage: normalizeTokenUsage(payload?.usage ?? null) };
+    return { content, usage: normalizeTokenUsage(payload?.usage ?? null), incompleteReason: choice?.finish_reason && choice.finish_reason !== "stop" ? `AI kết thúc bản dịch chưa hoàn tất (${choice.finish_reason}).` : null };
   }
 
   const reader = response.body.getReader();
@@ -1236,6 +1245,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   let finishReason: string | null = null;
   let reasoningChars = 0;
   let providerError: string | null = null;
+  let sawDone = false;
   let lastReported = 0;
   let tokenSinceHeartbeat = false;
   let lastHeartbeatAt = 0;
@@ -1259,7 +1269,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     if (!line.startsWith("data:")) return false;
     sawSseData = true;
     const data = line.slice(5).trim();
-    if (!data || data === "[DONE]") return data === "[DONE]";
+    if (!data || data === "[DONE]") { if (data === "[DONE]") sawDone = true; return data === "[DONE]"; }
     try {
       const chunk = JSON.parse(data) as {
         choices?: Array<{
@@ -1350,7 +1360,9 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     }
   }
   if (content.length > lastReported) await onProgress(content);
-  if (providerError && !content) throw new Error(`AI provider trả lỗi trong stream: ${providerError}`);
+  const incompleteReason = providerError ? `AI provider báo lỗi khi stream: ${providerError.slice(0, 200)}.`
+    : finishReason && finishReason !== "stop" ? `AI kết thúc bản dịch chưa hoàn tất (${finishReason}).`
+      : sawSseData && !finishReason && !sawDone ? "Stream AI bị ngắt trước tín hiệu hoàn tất." : null;
   if (!content) {
     if (reasoningChars > 0 && finishReason === "length") {
       throw new Error(`AI provider dùng hết giới hạn token cho reasoning (${reasoningChars} ký tự) trước khi xuất bản dịch.`);
@@ -1360,7 +1372,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     }
     throw new Error(`AI provider không trả nội dung stream${finishReason ? ` (finish_reason: ${finishReason})` : ""}${reasoningChars > 0 ? ` [reasoning: ${reasoningChars} ký tự]` : ""}.`);
   }
-  return { content, usage: normalizeTokenUsage(usage) };
+  return { content, usage: normalizeTokenUsage(usage), incompleteReason };
 }
 
 function normalizeTokenUsage(usage: TokenUsage | null): { promptTokens: number; completionTokens: number; totalTokens: number } | null {
