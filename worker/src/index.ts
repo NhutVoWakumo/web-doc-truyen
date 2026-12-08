@@ -37,6 +37,10 @@ const MAX_CHECKPOINTS_PER_QUEUE_RUN = 2;
 // checkpoint (it resets only after a durable slice), and the daily request /
 // character budget remains the hard circuit breaker against provider loops.
 const MAX_TRANSIENT_TRANSLATION_ATTEMPTS = 5;
+const MIN_TRANSLATION_SPLIT_CHARS = 120;
+const NORMAL_COMPLETION_TOKENS = 560;
+const RECOVERY_COMPLETION_TOKENS = 1_200;
+const AI_STREAM_USAGE_GRACE_MS = 1_000;
 // Checkpointing and heartbeats must never outlive the Worker invocation. If
 // PostgREST stalls, fail this slice, release the lease, and resume from the
 // durable cursor instead of holding a chapter in “Đang dịch” indefinitely.
@@ -69,6 +73,7 @@ type TranslationChunk = {
   translated_text: string | null;
   translated_title: string | null;
 };
+const translationChunkColumns = "id,chapter_id,source_start,source_end,source_hash,status,attempts,claim_token,translated_text,translated_title";
 type TranslationChapter = {
   id: string;
   title: string;
@@ -79,6 +84,7 @@ type TranslationChapter = {
   translation_raw_draft: string | null;
   translation_repair_attempts: number | null;
   translation_cursor: number | null;
+  translation_error: string | null;
   translation_title: string | null;
   book_id: string;
 };
@@ -110,6 +116,14 @@ const memoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản 
 const focusedMemoryFormat = `MEMORY: [{"source":"từ Hán mới","translation":"bản Việt/Hán-Việt","kind":"artifact"}] (tối đa 5; kind phải là đúng một trong person, place, faction, technique, artifact, realm, term. Nếu đoạn có nhân vật, pháp bảo, binh khí, công pháp, chiêu thức, tông môn/gia tộc, địa danh hoặc cảnh giới chưa nằm trong Canon, bắt buộc ghi các thực thể mới quan trọng nhất vào MEMORY — đặc biệt không bỏ sót tên nhân vật mới. Ưu tiên person, artifact và technique trước term. Không ghi từ phổ thông, động từ hay cụm miêu tả chung. Không có thực thể mới ghi []).`;
 const firstChunkFormat = `Đúng 3 phần: "TITLE: <tiêu đề Việt>", dòng "${focusedMemoryFormat}", một dòng trống rồi nội dung. MEMORY là metadata nội bộ duy nhất được phép có chữ Hán; không lặp lại trong nội dung.`;
 const continuationChunkFormat = `Đúng 2 phần: dòng "${focusedMemoryFormat}", một dòng trống rồi phần nội dung dịch nối tiếp. Không TITLE, không lặp lại phần trước.`;
+
+function translationOutputFormat(cursor: number, recoveringLength: boolean) {
+  if (!recoveringLength) return cursor === 0 ? firstChunkFormat : continuationChunkFormat;
+  // Keep using the established canon. Only skip generating NEW memory on
+  // this slice, so metadata cannot crowd out prose in a tight output budget.
+  return `${cursor === 0 ? 'Dòng đầu: "TITLE: <tiêu đề Việt>". ' : "Không TITLE. "}` +
+    'Tiếp theo ghi đúng "MEMORY: []", một dòng trống rồi dịch đầy đủ đoạn gốc. Không lặp lại phần trước.';
+}
 
 const hanzi = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 
@@ -738,7 +752,7 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
 
 async function processTranslationJob(env: Env, job: TranslationJob, translationsByOwner: Map<string, number>): Promise<boolean> {
   const limits = safetyLimits(env);
-  const [chapter] = await rest<TranslationChapter[]>(env, `/rest/v1/chapters?id=eq.${job.chapter_id}&select=id,title,chapter_number,source_text,translated_text,translation_draft,translation_raw_draft,translation_repair_attempts,translation_cursor,translation_title,book_id`);
+  const [chapter] = await rest<TranslationChapter[]>(env, `/rest/v1/chapters?id=eq.${job.chapter_id}&select=id,title,chapter_number,source_text,translated_text,translation_draft,translation_raw_draft,translation_repair_attempts,translation_cursor,translation_title,translation_error,book_id`);
   // A completed translation is immutable: never spend another request on it,
   // including when an old job survived a deploy or a worker retry.
   if (!chapter || chapter.translated_text) {
@@ -749,9 +763,26 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   if (!chapter.source_text) throw new NonRetriableError("Chương không có nội dung nguồn.");
   const sourceText = chapter.source_text;
   const cursor = Math.max(0, chapter.translation_cursor ?? 0);
-  const sourceChunk = nextSourceChunk(sourceText, cursor);
-  if (!sourceChunk) throw new NonRetriableError("Không tìm thấy phần nội dung cần dịch.");
-  const savedRepairDraft = chapter.translation_raw_draft;
+  const normalChunk = nextSourceChunk(sourceText, cursor);
+  if (!normalChunk) throw new NonRetriableError("Không tìm thấy phần nội dung cần dịch.");
+  if (sourceText.length > limits.charsPerChapter) throw new NonRetriableError("Chương quá dài so với giới hạn an toàn; không gọi AI.");
+  let durableChunk = await prepareTranslationChunk(env, chapter.id, cursor, sourceText, normalChunk);
+  if (durableChunk?.status === "done" && durableChunk.translated_text) {
+    // Reconcile a committed slice before considering any paid attempt.
+    return commitCompletedTranslationChunk(env, job, chapter, sourceText, durableChunk);
+  }
+  const legacyLengthFailure = /^AI kết thúc bản dịch chưa hoàn tất \(length\)\. Checkpoint chưa được lưu/.test(chapter.translation_error ?? "");
+  // A pre-deploy failure has not yet learned a smaller range. Adapt before
+  // sending the first manual retry, even if its attempt counter was reset.
+  const preflightSplit = legacyLengthFailure && durableChunk && durableChunk.source_end === cursor + normalChunk.length
+    ? shorterTranslationChunk(normalChunk) : null;
+  if (durableChunk && preflightSplit) {
+    await clearUnfinishedTranslationDraft(env, chapter, cursor, sourceText.length);
+    durableChunk = await resizeTranslationChunk(env, durableChunk, preflightSplit);
+  }
+  const sourceChunk = durableChunk ? sourceText.slice(cursor, durableChunk.source_end) : normalChunk;
+  const recoveringLength = legacyLengthFailure || sourceChunk.length < normalChunk.length;
+  const savedRepairDraft = preflightSplit ? null : chapter.translation_raw_draft;
   const savedRepairContent = savedRepairDraft ? parseStreamingTranslation(savedRepairDraft).content : "";
   const discardedIncompleteRepair = Boolean(savedRepairDraft && isTranslationTooShort(savedRepairContent, sourceChunk));
   const isRepair = Boolean(savedRepairDraft && !discardedIncompleteRepair);
@@ -767,13 +798,6 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
       body: JSON.stringify({ translation_raw_draft: null, translation_repair_attempts: 0, translation_chunk_draft: null }),
     });
     console.warn("Discarded incomplete translation repair seed", { jobId: job.id, chapterId: chapter.id, cursor, sourceChars: sourceChunk.length, repairChars: savedRepairContent.length });
-  }
-  if (sourceText.length > limits.charsPerChapter) throw new NonRetriableError("Chương quá dài so với giới hạn an toàn; không gọi AI.");
-  const durableChunk = await prepareTranslationChunk(env, chapter.id, cursor, sourceChunk);
-  if (durableChunk?.status === "done" && durableChunk.translated_text) {
-    // The provider result survived even if the previous Worker died before it
-    // advanced the chapter cursor. Reconcile it without another AI request.
-    return commitCompletedTranslationChunk(env, job, chapter, sourceText, durableChunk);
   }
   console.info("Translation checkpoint starting", { jobId: job.id, chapterId: chapter.id, cursor, sourceChars: sourceChunk.length, repair: isRepair });
   const [book] = await rest<{ owner_id: string }[]>(env, `/rest/v1/books?id=eq.${chapter.book_id}&select=owner_id`);
@@ -809,7 +833,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   }
   const claimToken = durableChunk ? crypto.randomUUID() : null;
   const [claimedChunk] = durableChunk && claimToken
-    ? await rest<TranslationChunk[]>(env, `/rest/v1/translation_chunks?id=eq.${durableChunk.id}&status=in.(queued,running)&translated_text=is.null`, {
+    ? await rest<TranslationChunk[]>(env, `/rest/v1/translation_chunks?${translationChunkClaimFilter(durableChunk)}`, {
         method: "PATCH",
         headers: { Prefer: "return=representation" },
         body: JSON.stringify({ status: "running", attempts: durableChunk.attempts + 1, claim_token: claimToken, locked_at: new Date().toISOString(), updated_at: new Date().toISOString(), error_message: null }),
@@ -823,15 +847,16 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   // A chapter is checkpointed in small streaming slices. Learn and apply canon
   // per slice so a name introduced halfway through a chapter is not lost.
   const memory = !isRepair ? await loadTranslationMemory(env, chapter.book_id, chapter.chapter_number, sourceChunk, cursor === 0) : null;
+  const outputFormat = translationOutputFormat(cursor, recoveringLength);
   const chunkInstruction = repairInstruction ?? (isRepair
-    ? `${cursor === 0 ? firstChunkFormat : continuationChunkFormat}\n${outputLanguageGuard}\n\nBản nháp dưới đây đã dịch gần đúng nhưng còn sót chữ Hán. Đối chiếu lại nguyên văn để không bỏ mất câu nào; viết lại đầy đủ, không tóm tắt, giữ đúng định dạng và thay mọi chữ Hán bằng tiếng Việt/Hán-Việt.\n\nNguyên văn cần giữ đủ ý:\n${sourceChunk}\n\nBản nháp cần sửa:\n${savedRepairDraft}`
+    ? `${outputFormat}\n${outputLanguageGuard}\n\nBản nháp dưới đây đã dịch gần đúng nhưng còn sót chữ Hán. Đối chiếu lại nguyên văn để không bỏ mất câu nào; viết lại đầy đủ, không tóm tắt, giữ đúng định dạng và thay mọi chữ Hán bằng tiếng Việt/Hán-Việt.\n\nNguyên văn cần giữ đủ ý:\n${sourceChunk}\n\nBản nháp cần sửa:\n${savedRepairDraft}`
     : cursor === 0
-    ? `${firstChunkFormat}\n${outputLanguageGuard}${memory?.instruction ?? ""}\n\nTiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceChunk}`
-    : `${continuationChunkFormat}\n${outputLanguageGuard}${memory?.instruction ?? ""}${priorTail ? `\n\nĐoạn Việt ngay trước đó để giữ mạch văn (không lặp lại):\n${priorTail}` : ""}\n\nPhần gốc cần dịch tiếp:\n${sourceChunk}`);
+    ? `${outputFormat}\n${outputLanguageGuard}${memory?.instruction ?? ""}\n\nTiêu đề chương:\n${chapter.title}\n\nNội dung gốc:\n${sourceChunk}`
+    : `${outputFormat}\n${outputLanguageGuard}${memory?.instruction ?? ""}${priorTail ? `\n\nĐoạn Việt ngay trước đó để giữ mạch văn (không lặp lại):\n${priorTail}` : ""}\n\nPhần gốc cần dịch tiếp:\n${sourceChunk}`);
   // Cloudflare cancels detached waitUntil work around the 30s mark. Keep a
   // checkpoint comfortably below that runtime ceiling; this remains genuine
   // SSE streaming, just in durable sub-chapter slices.
-  const ai = await openTranslationStream(providers, { temperature: 0.05, max_completion_tokens: repairInstruction ? 220 : 560, stream: true, messages: [{ role: "system", content: repairInstruction ? "Bạn là biên tập viên Hán-Việt. Chỉ trả JSON array theo yêu cầu, không thêm nội dung khác." : xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
+  const ai = await openTranslationStream(providers, { temperature: 0.05, max_completion_tokens: repairInstruction ? 220 : recoveringLength ? RECOVERY_COMPLETION_TOKENS : NORMAL_COMPLETION_TOKENS, stream: true, messages: [{ role: "system", content: repairInstruction ? "Bạn là biên tập viên Hán-Việt. Chỉ trả JSON array theo yêu cầu, không thêm nội dung khác." : xianxiaPrompt }, { role: "user", content: chunkInstruction }] });
   const streamed = await readOpenAIStream(ai, async (partial) => {
     if (repairInstruction) return;
     // Continuation checkpoints use the same MEMORY header as the first one.
@@ -859,6 +884,20 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   console.info("Translation checkpoint stream completed", { jobId: job.id, chapterId: chapter.id, cursor, outputChars: streamed.content.length });
   const raw = streamed.content;
   if (streamed.usage) await recordTokenUsage(env, book.owner_id, streamed.usage);
+  if (streamed.finishReason === "length" && streamed.incompleteReason === unfinishedTranslationReason("length")) {
+    const shorter = shorterTranslationChunk(sourceChunk);
+    if (claimedChunk && shorter) {
+      // Clear the failed stream/repair seed, never the committed chapter
+      // draft. The new end and hash survive a crash or manual job retry.
+      await clearUnfinishedTranslationDraft(env, chapter, cursor, sourceText.length);
+      await resizeTranslationChunk(env, claimedChunk, shorter);
+      await rest(env, `/rest/v1/translation_jobs?id=eq.${job.id}&status=eq.running`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date().toISOString(), locked_at: null, error_message: null }) });
+      console.warn("Translation checkpoint shortened after output limit", { jobId: job.id, chapterId: chapter.id, cursor, fromChars: sourceChunk.length, toChars: shorter.length });
+      return true;
+    }
+    await clearUnfinishedTranslationDraft(env, chapter, cursor, sourceText.length);
+    throw new NonRetriableError("AI chạm giới hạn đầu ra (length). Đã giữ các phần hoàn tất; phần hiện tại chưa được lưu để tránh mất nội dung.");
+  }
   if (streamed.incompleteReason) throw new NonRetriableError(`${streamed.incompleteReason} Checkpoint chưa được lưu; hãy thử lại phần này.`);
   if (!raw) throw new Error("AI provider không trả bản dịch.");
   let checkpoint: ReturnType<typeof parseStreamingTranslation>;
@@ -936,30 +975,91 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   return commitCompletedTranslationChunk(env, job, { ...chapter, translation_draft: chapter.translation_draft, translation_title: parsed.title }, sourceText, { ...committedChunk, translated_text: parsed.content, translated_title: parsed.title }, completed);
 }
 
-async function prepareTranslationChunk(env: Env, chapterId: string, sourceStart: number, sourceText: string): Promise<TranslationChunk | null> {
-  const sourceHash = await sha256(sourceText);
-  const filter = `chapter_id=eq.${chapterId}&source_start=eq.${sourceStart}&source_hash=eq.${encodeURIComponent(sourceHash)}`;
+async function prepareTranslationChunk(env: Env, chapterId: string, sourceStart: number, sourceText: string, normalChunk: string): Promise<TranslationChunk | null> {
+  const filter = `chapter_id=eq.${chapterId}&source_start=eq.${sourceStart}`;
   let chunks: TranslationChunk[];
   try {
-    chunks = await rest<TranslationChunk[]>(env, `/rest/v1/translation_chunks?${filter}&select=id,chapter_id,source_start,source_end,source_hash,status,attempts,claim_token,translated_text,translated_title&limit=1`);
+    chunks = await rest<TranslationChunk[]>(env, `/rest/v1/translation_chunks?${filter}&select=${translationChunkColumns}&order=source_end.asc`);
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
-    if (/PGRST205|translation_chunks/.test(message)) {
+    if (/PGRST205/.test(message)) {
       console.warn("Durable chunk migration is not available; using legacy checkpoint columns.");
       return null;
     }
     throw error;
   }
-  let [chunk] = chunks;
-  if (chunk) return chunk;
+  const existing = await findMatchingTranslationChunk(chunks, sourceText, sourceStart);
+  if (existing) return existing;
+  const sourceHash = await sha256(normalChunk);
   await rest(env, "/rest/v1/translation_chunks", {
     method: "POST",
     headers: { Prefer: "resolution=ignore-duplicates" },
-    body: JSON.stringify({ chapter_id: chapterId, source_start: sourceStart, source_end: sourceStart + sourceText.length, source_hash: sourceHash, status: "queued", attempts: 0 }),
+    body: JSON.stringify({ chapter_id: chapterId, source_start: sourceStart, source_end: sourceStart + normalChunk.length, source_hash: sourceHash, status: "queued", attempts: 0 }),
   });
-  [chunk] = await rest<TranslationChunk[]>(env, `/rest/v1/translation_chunks?${filter}&select=id,chapter_id,source_start,source_end,source_hash,status,attempts,claim_token,translated_text,translated_title&limit=1`);
+  const [chunk] = await rest<TranslationChunk[]>(env, `/rest/v1/translation_chunks?${filter}&source_hash=eq.${sourceHash}&select=${translationChunkColumns}&limit=1`);
   if (!chunk) throw new Error("Không thể tạo checkpoint bền vững.");
   return chunk;
+}
+
+async function findMatchingTranslationChunk(chunks: TranslationChunk[], sourceText: string, cursor: number) {
+  let unfinished: TranslationChunk | undefined;
+  for (const chunk of chunks) {
+    if (chunk.source_start !== cursor || chunk.source_end <= cursor || chunk.source_end > sourceText.length) continue;
+    if (chunk.status === "done" && !chunk.translated_text) continue;
+    if (await sha256(sourceText.slice(cursor, chunk.source_end)) !== chunk.source_hash) continue;
+    if (chunk.status === "done") return chunk;
+    if (!unfinished || chunk.source_end < unfinished.source_end) unfinished = chunk;
+  }
+  return unfinished;
+}
+
+function shorterTranslationChunk(source: string) {
+  if (source.length < 2 * MIN_TRANSLATION_SPLIT_CHARS) return null;
+  // Prefer a sentence near the halfway mark, but always make a substantial
+  // reduction. With normal ~500-char slices this permits at most two splits
+  // at the same cursor, regardless of restarts and resetting attempt counts.
+  const midpoint = Math.floor(source.length / 2);
+  const lower = Math.max(MIN_TRANSLATION_SPLIT_CHARS, midpoint - 45);
+  const upper = Math.min(source.length - MIN_TRANSLATION_SPLIT_CHARS, midpoint + 45);
+  let split = midpoint;
+  let distance = Infinity;
+  const boundaries = /(?:\n+|[。！？.!?]+[”’」』）)"]*)/gu;
+  for (const match of source.matchAll(boundaries)) {
+    const end = match.index + match[0].length;
+    if (end >= lower && end <= upper && Math.abs(end - midpoint) < distance) {
+      split = end;
+      distance = Math.abs(end - midpoint);
+    }
+  }
+  // Use UTF-16 offsets throughout; don't cut a supplementary character in half.
+  if (/[\uDC00-\uDFFF]/u.test(source[split])) {
+    if (split + 1 <= upper) split++;
+    else if (split - 1 >= lower) split--;
+    else return null;
+  }
+  return source.slice(0, split);
+}
+
+function translationChunkClaimFilter(chunk: TranslationChunk) {
+  const claimFilter = chunk.claim_token ? `claim_token=eq.${chunk.claim_token}` : "claim_token=is.null";
+  return `id=eq.${chunk.id}&status=eq.${chunk.status}&source_hash=eq.${chunk.source_hash}&attempts=eq.${chunk.attempts}&${claimFilter}&translated_text=is.null`;
+}
+
+async function resizeTranslationChunk(env: Env, chunk: TranslationChunk, shorterSource: string) {
+  const [resized] = await rest<TranslationChunk[]>(env, `/rest/v1/translation_chunks?${translationChunkClaimFilter(chunk)}`, {
+    method: "PATCH",
+    headers: { Prefer: "return=representation" },
+    body: JSON.stringify({ source_end: chunk.source_start + shorterSource.length, source_hash: await sha256(shorterSource), status: "queued", draft_text: null, locked_at: null, claim_token: null, next_run_at: new Date().toISOString(), updated_at: new Date().toISOString(), finished_at: null, error_message: null }),
+  });
+  if (!resized) throw new NonRetriableError("Checkpoint đã đổi quyền xử lý; không lưu đầu ra bị ngắt.");
+  return resized;
+}
+
+async function clearUnfinishedTranslationDraft(env: Env, chapter: TranslationChapter, cursor: number, sourceLength: number) {
+  await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}&translation_cursor=eq.${cursor}&translated_text=is.null`, {
+    method: "PATCH",
+    body: JSON.stringify({ translation_raw_draft: null, translation_repair_attempts: 0, translation_chunk_draft: null, translation_progress: Math.max(1, Math.min(95, Math.round(cursor / sourceLength * 100))) }),
+  });
 }
 
 async function commitCompletedTranslationChunk(
@@ -1141,7 +1241,7 @@ async function openTranslationStream(providers: ProviderConfig[], payload: Recor
     const endpoint = `${provider.baseUrl.replace(/\/$/, "")}/chat/completions`;
     const headers = { "content-type": "application/json", authorization: `Bearer ${provider.apiKey}` };
     const openRouter = isOpenRouterBaseUrl(provider.baseUrl);
-    const baseMaxTokens = typeof payload.max_completion_tokens === "number" ? payload.max_completion_tokens : 560;
+    const baseMaxTokens = typeof payload.max_completion_tokens === "number" ? payload.max_completion_tokens : NORMAL_COMPLETION_TOKENS;
     const basePayload: Record<string, unknown> = openRouter
       ? { ...payload, max_completion_tokens: Math.max(baseMaxTokens, 1800), reasoning: { effort: "none" } }
       : payload;
@@ -1212,6 +1312,10 @@ function extractTextContent(value: unknown): string {
   return "";
 }
 
+function unfinishedTranslationReason(finishReason: string | null) {
+  return finishReason && finishReason !== "stop" ? `AI kết thúc bản dịch chưa hoàn tất (${finishReason}).` : null;
+}
+
 async function readOpenAIStream(response: Response, onProgress: (partial: string) => Promise<void>, onHeartbeat: () => Promise<void>) {
   if (!response.body) throw new Error("AI provider không trả stream bản dịch.");
   const contentType = response.headers.get("content-type") ?? "";
@@ -1227,11 +1331,13 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     }
     const choice = payload?.choices?.[0];
     const content = extractTextContent(choice?.message?.content) || (typeof choice?.text === "string" ? choice.text : "");
-    if (!content) {
+    const finishReason = choice?.finish_reason ?? null;
+    const incompleteReason = unfinishedTranslationReason(finishReason);
+    if (!content && !incompleteReason) {
       throw new Error(`AI provider không trả nội dung${choice?.finish_reason ? ` (finish_reason: ${choice.finish_reason})` : ""}.`);
     }
-    await onProgress(content);
-    return { content, usage: normalizeTokenUsage(payload?.usage ?? null), incompleteReason: choice?.finish_reason && choice.finish_reason !== "stop" ? `AI kết thúc bản dịch chưa hoàn tất (${choice.finish_reason}).` : null };
+    if (content && !incompleteReason) await onProgress(content);
+    return { content, usage: normalizeTokenUsage(payload?.usage ?? null), finishReason, incompleteReason };
   }
 
   const reader = response.body.getReader();
@@ -1249,12 +1355,16 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   let lastReported = 0;
   let tokenSinceHeartbeat = false;
   let lastHeartbeatAt = 0;
+  let terminalDeadline: number | null = null;
   const readWithIdleDeadline = async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
         reader.read(),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("AI stream không có token mới quá 45 giây.")), AI_STREAM_IDLE_TIMEOUT_MS); }),
+        new Promise<null>((resolve, reject) => {
+          timer = setTimeout(() => terminalDeadline !== null ? resolve(null) : reject(new Error("AI stream không có token mới quá 45 giây.")),
+            terminalDeadline === null ? AI_STREAM_IDLE_TIMEOUT_MS : Math.max(0, terminalDeadline - Date.now()));
+        }),
       ]);
     } finally {
       if (timer) clearTimeout(timer);
@@ -1301,8 +1411,13 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
       content += delta;
       if (delta) tokenSinceHeartbeat = true;
       if (chunk.usage) usage = chunk.usage;
-      if (choice?.finish_reason) finishReason = choice.finish_reason;
-      return Boolean(choice?.finish_reason);
+      if (choice?.finish_reason && !finishReason) {
+        finishReason = choice.finish_reason;
+        terminalDeadline = Date.now() + AI_STREAM_USAGE_GRACE_MS;
+      }
+      // Usage may arrive in a separate SSE packet after finish_reason.
+      // Never let a missing usage trailer hold a completed stream open.
+      return Boolean(finishReason && usage);
     } catch {
       // Ignore provider keepalives or non-JSON SSE metadata; valid content
       // arrives in regular `data: { ... }` messages.
@@ -1311,13 +1426,19 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   };
   let finished = false;
   while (true) {
-    let packet: ReadableStreamReadResult<Uint8Array>;
+    let packet: ReadableStreamReadResult<Uint8Array> | null;
     try {
       packet = await readWithIdleDeadline();
     } catch (error) {
-      await reader.cancel().catch(() => undefined);
-      throw error;
+      if (terminalDeadline === null) {
+        void reader.cancel().catch(() => undefined);
+        throw error;
+      }
+      // A transport error after the terminal event only loses the optional
+      // usage trailer. It cannot undo a stop or turn a length into a success.
+      packet = null;
     }
+    if (!packet) { void reader.cancel().catch(() => undefined); break; }
     const { done, value } = packet;
     const decoded = decoder.decode(value, { stream: !done });
     if (!sawSseData && rawFallback.length < 16_384) rawFallback += decoded;
@@ -1325,7 +1446,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? "";
     for (const line of lines) finished = consume(line) || finished;
-    if (tokenSinceHeartbeat && Date.now() - lastHeartbeatAt >= 5_000) {
+    if (!terminalDeadline && !finished && tokenSinceHeartbeat && Date.now() - lastHeartbeatAt >= 5_000) {
       await onHeartbeat();
       lastHeartbeatAt = Date.now();
       tokenSinceHeartbeat = false;
@@ -1333,9 +1454,9 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     // Persist at useful reading increments without pausing SSE consumption for
     // several Supabase writes every few tokens. The final partial is always
     // flushed below, so this only reduces write amplification.
-    if (content.length - lastReported >= 360) { await onProgress(content); lastReported = content.length; }
-    if (done || finished) {
-      if (finished && !done) await reader.cancel();
+    if (!terminalDeadline && !finished && content.length - lastReported >= 360) { await onProgress(content); lastReported = content.length; }
+    if (done || finished || (terminalDeadline !== null && Date.now() >= terminalDeadline)) {
+      if (!done) void reader.cancel().catch(() => undefined);
       break;
     }
   }
@@ -1359,20 +1480,17 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
       // Fall through to diagnostic error below.
     }
   }
-  if (content.length > lastReported) await onProgress(content);
   const incompleteReason = providerError ? `AI provider báo lỗi khi stream: ${providerError.slice(0, 200)}.`
-    : finishReason && finishReason !== "stop" ? `AI kết thúc bản dịch chưa hoàn tất (${finishReason}).`
-      : sawSseData && !finishReason && !sawDone ? "Stream AI bị ngắt trước tín hiệu hoàn tất." : null;
-  if (!content) {
-    if (reasoningChars > 0 && finishReason === "length") {
-      throw new Error(`AI provider dùng hết giới hạn token cho reasoning (${reasoningChars} ký tự) trước khi xuất bản dịch.`);
-    }
+    : unfinishedTranslationReason(finishReason)
+      ?? (sawSseData && !finishReason && !sawDone ? "Stream AI bị ngắt trước tín hiệu hoàn tất." : null);
+  if (content.length > lastReported && !incompleteReason) await onProgress(content);
+  if (!content && !incompleteReason) {
     if (finishReason === "content_filter") {
       throw new Error("AI provider chặn nội dung chương này (content_filter).");
     }
     throw new Error(`AI provider không trả nội dung stream${finishReason ? ` (finish_reason: ${finishReason})` : ""}${reasoningChars > 0 ? ` [reasoning: ${reasoningChars} ký tự]` : ""}.`);
   }
-  return { content, usage: normalizeTokenUsage(usage), incompleteReason };
+  return { content, usage: normalizeTokenUsage(usage), finishReason, incompleteReason };
 }
 
 function normalizeTokenUsage(usage: TokenUsage | null): { promptTokens: number; completionTokens: number; totalTokens: number } | null {

@@ -6,8 +6,8 @@ const vm = require("node:vm");
 const ts = require("typescript");
 
 const source = fs.readFileSync(require("node:path").join(__dirname, "../src/index.ts"), "utf8");
-const fragment = source.slice(source.indexOf("function extractTextContent("), source.indexOf("async function crawlChapter("));
-const context = { TextDecoder, setTimeout, clearTimeout, console, AI_STREAM_IDLE_TIMEOUT_MS: 2000, NonRetriableError: class extends Error {} };
+const fragment = source.slice(source.indexOf("function extractTextContent("), source.indexOf("async function refreshModels("));
+const context = { TextDecoder, setTimeout, clearTimeout, console, AI_STREAM_IDLE_TIMEOUT_MS: 2000, AI_STREAM_USAGE_GRACE_MS: 30, NonRetriableError: class extends Error {} };
 vm.createContext(context);
 vm.runInContext(ts.transpile(fragment, { target: ts.ScriptTarget.ES2022 }) + ";globalThis.read=readOpenAIStream", context);
 const validator = source.slice(source.indexOf("const hanzi ="), source.indexOf("function hasHanzi("));
@@ -43,6 +43,43 @@ test("rejects a truncated JSON response", async () => {
   const response = Response.json({ choices: [{ message: { content: "Phần chưa đủ" }, finish_reason: "length" }] });
   const result = await read(response);
   assert.match(result.incompleteReason, /length/);
+});
+test("keeps usage arriving in a separate frame after a reasoning-only length finish", async () => {
+  const encoder = new TextEncoder();
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"reasoning_content":"thinking"},"finish_reason":"length"}]}\n\n'));
+      controller.enqueue(encoder.encode('data: {"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":560,"total_tokens":590}}\n\n'));
+      controller.close();
+    },
+  }));
+  const result = await read(response);
+  assert.equal(result.content, "");
+  assert.equal(result.finishReason, "length");
+  assert.equal(result.usage.completionTokens, 560);
+});
+test("handles a JSON length response with no visible text", async () => {
+  const result = await read(Response.json({ choices: [{ message: {}, finish_reason: "length" }], usage: { prompt_tokens: 30, completion_tokens: 560, total_tokens: 590 } }));
+  assert.equal(result.content, "");
+  assert.equal(result.finishReason, "length");
+  assert.equal(result.usage.totalTokens, 590);
+});
+test("does not wait for the idle timeout if the optional usage trailer never comes", async () => {
+  let cancelled = false;
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Đã xong."},"finish_reason":"stop"}]}\n\n'));
+    },
+    cancel() { cancelled = true; },
+  }));
+  assert.equal((await read(response)).incompleteReason, null);
+  assert.equal(cancelled, true);
+});
+test("does not publish the terminal partial text on length", async () => {
+  let progressCalls = 0;
+  const result = await context.read(sse(content, { choices: [{ finish_reason: "length" }] }), async () => progressCalls++, async () => {});
+  assert.equal(result.finishReason, "length");
+  assert.equal(progressCalls, 0);
 });
 test("rejects a long translation ending mid-sentence when source is complete", () => {
   assert.throws(() => context.validate(`${"Một đoạn dịch. ".repeat(20)}Câu này chưa`, "原文完整。"), /cắt giữa câu/);
