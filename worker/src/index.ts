@@ -670,7 +670,7 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
       startUrl = (await crawlChapter(env, latest[0].source_url, latestNumber?.chapter_number ?? undefined)).nextUrl;
     } catch (primaryError) {
       const expectedNumber = inferredStartNumber;
-      if (expectedNumber == null || !isHongmengSource(latest[0].source_url)) throw primaryError;
+      if (expectedNumber == null || (!isHongmengPiaotiaSource(safeHost(latest[0].source_url), latest[0].source_url) && !isHongmengXswSource(latest[0].source_url))) throw primaryError;
       const backupUrl = await selectFresherSource(env, expectedNumber, latestNumber?.chapter_number ?? null, job.id).catch(() => null)
         ?? await backupChapterUrl(env, expectedNumber).catch(() => null);
       if (!backupUrl) throw new CrawlFailure(`Không đọc được chương mốc từ nguồn chính ${safeHost(latest[0].source_url)} và backup chưa có chương ${expectedNumber}: ${safeCrawlError(primaryError)}`, crawlDiagnostics(primaryError));
@@ -678,14 +678,18 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
       startUrl = backupUrl;
     }
   }
-  if ((job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null && (isHongmengSource(startUrl) || isHongmengSource(latestSourceUrl))) {
+  const startHost = startUrl ? safeHost(startUrl) : "";
+  if ((job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null && (isHongmengPiaotiaSource(startHost, startUrl) || isHongmengXswSource(startUrl) || isHongmengXswSource(latestSourceUrl) || startHost === "www.85novel.com")) {
     const selectedBackup = await selectFresherSource(env, inferredStartNumber, latestNumber?.chapter_number ?? null, job.id);
     if (selectedBackup) startUrl = selectedBackup;
   }
-  if (!startUrl && (job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null && latestSourceUrl) {
-    if (isHongmengSource(latestSourceUrl)) {
-      const fresherUrl = await selectFresherSource(env, inferredStartNumber, latestNumber?.chapter_number ?? null, job.id);
-      if (fresherUrl) startUrl = fresherUrl;
+  // If the stored source is at its frontier, it may return no next URL. Still
+  // compare the mirrors before declaring a healthy no-op: Piaotia can be ahead
+  // of 85novel and the database while the currently stored page has no next link.
+  if (!startUrl && (job.kind === "prefetch" || job.kind === "backfill") && inferredStartNumber != null) {
+    const latestHost = safeHost(latestSourceUrl);
+    if (isHongmengPiaotiaSource(latestHost, latestSourceUrl) || isHongmengXswSource(latestSourceUrl) || latestHost === "www.85novel.com") {
+      startUrl = await selectFresherSource(env, inferredStartNumber, latestNumber?.chapter_number ?? null, job.id) ?? null;
     }
   }
   // A null primary next link can still mean the mirror is behind another
@@ -706,12 +710,12 @@ async function processCrawlJob(env: Env, job: CrawlJob): Promise<boolean> {
     // Piaotia's final chapter links back to its directory index rather than
     // omitting the next link. That is a successful source frontier, not a
     // malformed chapter and must not roll back the valid pages before it.
-    if (isPiaotiaDirectoryUrl(next) || isXswDirectoryUrl(next)) {
+    if (isPiaotiaDirectoryUrl(next) || isHongmengXswDirectoryUrl(next)) {
       next = null;
       break;
     }
     const expectedNumber = inferredStartNumber == null ? undefined : inferredStartNumber + chapters.length;
-    const chapter = await crawlWithBackup(env, next, expectedNumber, job.id);
+    const chapter = await crawlWithBackup(env, next, expectedNumber, job.id, job.book_id);
     chapters.push(chapter);
     next = chapter.nextUrl;
   }
@@ -1238,49 +1242,60 @@ function isOpenRouterBaseUrl(baseUrl: string) {
 async function openTranslationStream(providers: ProviderConfig[], payload: Record<string, unknown>) {
   let lastError = "Không thể kết nối provider.";
   for (const provider of providers) {
-    const endpoint = `${provider.baseUrl.replace(/\/$/, "")}/chat/completions`;
+    const baseUrl = provider.baseUrl.replace(/\/$/, "");
+    const responsesEndpoint = `${baseUrl}/responses`;
+    const chatEndpoint = `${baseUrl}/chat/completions`;
     const headers = { "content-type": "application/json", authorization: `Bearer ${provider.apiKey}` };
     const openRouter = isOpenRouterBaseUrl(provider.baseUrl);
     const baseMaxTokens = typeof payload.max_completion_tokens === "number" ? payload.max_completion_tokens : NORMAL_COMPLETION_TOKENS;
-    const basePayload: Record<string, unknown> = openRouter
+    const chatPayload: Record<string, unknown> = openRouter
       ? { ...payload, max_completion_tokens: Math.max(baseMaxTokens, 1800), reasoning: { effort: "none" } }
       : payload;
+    const responsePayload = toResponsesPayload(payload, provider.model, openRouter ? { effort: "none" } : undefined);
     let response: Response;
     try {
-      response = await fetchWithStreamStartDeadline(endpoint, headers, { ...basePayload, model: provider.model, stream_options: { include_usage: true } });
+      // Prefer the newer Responses protocol. Some OpenAI-compatible gateways
+      // expose /models but not /responses, so failure before stream start is
+      // safely downgraded to Chat Completions without duplicating prose.
+      response = await fetchWithStreamStartDeadline(responsesEndpoint, headers, responsePayload);
     } catch {
-      // No HTTP response means no stream and no prose was produced; the next
-      // configured provider is therefore safe to try.
+      response = new Response(null, { status: 599 });
+    }
+    if (response.ok) return response;
+    lastError = `AI Responses provider HTTP ${response.status}.`;
+    // A gateway can support Chat Completions only. Try it only before a
+    // Responses stream exists; a 503 on Responses must not strand the job.
+    let errorText = "";
+    try { errorText = await response.text(); } catch { /* no body */ }
+    let fallback: Response;
+    try {
+      fallback = await fetchWithStreamStartDeadline(chatEndpoint, headers, { ...chatPayload, model: provider.model, stream_options: { include_usage: true } });
+    } catch {
       lastError = "Provider không phản hồi trước khi bắt đầu stream.";
       continue;
     }
-    if (response.ok) return response;
-    lastError = `AI provider HTTP ${response.status}.`;
-    // Fallback only before a stream exists: no duplicate partial prose/token.
-    if (response.status === 408 || response.status === 429 || response.status >= 500) continue;
-    if (response.status === 400) {
-      const errorText = await response.text();
-      const dropStreamOptions = /stream_options|include_usage/i.test(errorText);
-      const dropReasoning = openRouter && /reasoning|effort/i.test(errorText);
-      if (dropStreamOptions || dropReasoning) {
-        const retryPayload: Record<string, unknown> = { ...basePayload, model: provider.model };
-        if (!dropStreamOptions) retryPayload.stream_options = { include_usage: true };
-        if (dropReasoning) delete retryPayload.reasoning;
-        let fallback: Response;
-        try {
-          fallback = await fetchWithStreamStartDeadline(endpoint, headers, retryPayload);
-        } catch {
-          lastError = "Provider không phản hồi trước khi bắt đầu stream.";
-          continue;
-        }
-        if (fallback.ok) return fallback;
-        lastError = `AI provider HTTP ${fallback.status}.`;
-        if (fallback.status === 408 || fallback.status === 429 || fallback.status >= 500) continue;
-      }
+    if (fallback.ok) return fallback;
+    lastError = `AI provider HTTP ${fallback.status}.`;
+    if (fallback.status === 400 && (/stream_options|include_usage/i.test(errorText) || openRouter)) {
+      const retryPayload: Record<string, unknown> = { ...chatPayload, model: provider.model };
+      if (openRouter) retryPayload.reasoning = { effort: "none" };
+      const retry = await fetchWithStreamStartDeadline(chatEndpoint, headers, retryPayload).catch(() => null);
+      if (retry?.ok) return retry;
     }
+    if (fallback.status === 408 || fallback.status === 429 || fallback.status >= 500) continue;
     throw new Error(lastError);
   }
   throw new Error(lastError);
+}
+
+function toResponsesPayload(payload: Record<string, unknown>, model: string, reasoning?: Record<string, unknown>) {
+  const messages = Array.isArray(payload.messages) ? payload.messages as Array<{ role: string; content: unknown }> : [];
+  const input = messages.map((message) => ({
+    role: message.role,
+    content: [{ type: "input_text", text: extractTextContent(message.content) }],
+  }));
+  const maxTokens = typeof payload.max_completion_tokens === "number" ? payload.max_completion_tokens : NORMAL_COMPLETION_TOKENS;
+  return { model, input, stream: true, max_output_tokens: maxTokens, ...(reasoning ? { reasoning } : {}) };
 }
 
 async function fetchWithStreamStartDeadline(endpoint: string, headers: Record<string, string>, payload: Record<string, unknown>) {
@@ -1356,6 +1371,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   let tokenSinceHeartbeat = false;
   let lastHeartbeatAt = 0;
   let terminalDeadline: number | null = null;
+  let responsesProtocol = false;
   const readWithIdleDeadline = async () => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1382,6 +1398,9 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
     if (!data || data === "[DONE]") { if (data === "[DONE]") sawDone = true; return data === "[DONE]"; }
     try {
       const chunk = JSON.parse(data) as {
+        type?: string;
+        delta?: unknown;
+        response?: { status?: string; incomplete_details?: { reason?: string } | null; usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } | null };
         choices?: Array<{
           delta?: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown };
           message?: { content?: unknown };
@@ -1394,6 +1413,27 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
       if (chunk.error) {
         providerError = typeof chunk.error === "string" ? chunk.error : chunk.error.message ?? JSON.stringify(chunk.error);
         return true;
+      }
+      if (typeof chunk.type === "string" && chunk.type.startsWith("response.")) {
+        responsesProtocol = true;
+        if (chunk.type === "response.output_text.delta" && typeof chunk.delta === "string") {
+          content += chunk.delta;
+          tokenSinceHeartbeat = true;
+          if (!receivedFirstToken) { receivedFirstToken = true; console.info("AI Responses stream received first token"); }
+        }
+        if (chunk.type === "response.completed") {
+          const status = chunk.response?.status;
+          const reason = chunk.response?.incomplete_details?.reason;
+          if (chunk.response?.usage) usage = {
+            prompt_tokens: chunk.response.usage.input_tokens,
+            completion_tokens: chunk.response.usage.output_tokens,
+            total_tokens: chunk.response.usage.total_tokens,
+          };
+          if (status === "incomplete" || reason) finishReason = reason ?? "incomplete";
+          else finishReason = "stop";
+          terminalDeadline = Date.now() + AI_STREAM_USAGE_GRACE_MS;
+        }
+        return Boolean(finishReason && usage);
       }
       const choice = chunk.choices?.[0];
       const delta = extractTextContent(choice?.delta?.content)
@@ -1524,12 +1564,14 @@ async function refreshModels(env: Env) {
   await rest(env, "/rest/v1/provider_models", { method: "POST", headers: { Prefer: "resolution=merge-duplicates" }, body: JSON.stringify(models.map((id) => ({ id, refreshed_at: new Date().toISOString() }))) });
 }
 
-async function crawlChapter(env: Env, sourceUrl: string, expectedNumber?: number): Promise<Chapter> {
+async function crawlChapter(env: Env, sourceUrl: string, expectedNumber?: number, bookId?: string): Promise<Chapter> {
   const url = new URL(sourceUrl);
   const isXsw = ["m.xsw.tw", "www.xsw.tw"].includes(url.hostname) && /^\/\d+\/\d+\.html$/.test(url.pathname);
   const isPiaotia = ["www.piaotia.com", "piaotia.com"].includes(url.hostname) && /^\/html\/\d+\/\d+\/\d+\.html$/.test(url.pathname);
   const is85Novel = url.hostname === "www.85novel.com" && /^\/book\/2500946\/\d+\.html$/.test(url.pathname);
-  if (url.protocol !== "https:" || (!isXsw && !isPiaotia && !is85Novel)) throw new Error("Nguồn không được hỗ trợ.");
+  const isXiaoshuoren = url.hostname === "www.xiaoshuoren.com" && /^\/hongmengbatijue\/\d+(?:_\d+)?\/$/.test(url.pathname);
+  const isHongmengSource = is85Novel || isPiaotia || isXiaoshuoren;
+  if (url.protocol !== "https:" || (!isXsw && !isHongmengSource)) throw new Error("Nguồn không được hỗ trợ.");
   if (!env.CRAWL_BRIDGE_URL || !env.CRAWL_BRIDGE_SECRET) throw new NonRetriableError("Crawler bridge chưa được cấu hình.");
   const params = new URLSearchParams({ url: url.toString() });
   if (expectedNumber != null) params.set("expectedNumber", String(expectedNumber));
@@ -1541,72 +1583,147 @@ async function crawlChapter(env: Env, sourceUrl: string, expectedNumber?: number
   const chapter = payload as unknown as Omit<Chapter, "contentHash">;
   // 85novel is the Hongmeng backup. Short partial DOM subtrees can contain
   // 500+ characters and previously passed validation as complete chapters.
-  const minChapterChars = is85Novel || isHongmengPiaotiaSource(url.hostname, url.toString()) || isHongmengXswSource(url.toString()) ? 1_200 : 80;
+  const minChapterChars = isXiaoshuoren ? 1_600 : is85Novel || isHongmengPiaotiaSource(url.hostname, url.toString()) || isHongmengXswSource(url.toString()) ? 1_200 : 80;
   if (!chapter.number || !/^第\s*\d+\s*章/.test(chapter.title) || chapter.sourceText.trim().length < minChapterChars) {
     throw new CrawlFailure(`Dữ liệu chương không đạt kiểm tra chất lượng: title=${chapter.title.slice(0, 80)}, number=${chapter.number ?? "null"}, chars=${chapter.sourceText.length}.`, []);
   }
-  return { ...chapter, contentHash: await sha256(chapter.sourceText) };
+  if (isHongmengSource && bookId && expectedNumber != null) {
+    await validateHongmengChapterOrder(env, bookId, expectedNumber, chapter.sourceText);
+  }
+  const sourceText = chapter.sourceText;
+  return { ...chapter, sourceText, contentHash: await sha256(sourceText) };
 }
 
-async function crawlWithBackup(env: Env, sourceUrl: string, expectedNumber: number | undefined, jobId: string): Promise<Chapter> {
+async function crawlWithBackup(env: Env, sourceUrl: string, expectedNumber: number | undefined, jobId: string, bookId: string): Promise<Chapter> {
   try {
-    const primary = await crawlChapter(env, sourceUrl, expectedNumber);
+    const primary = await crawlChapter(env, sourceUrl, expectedNumber, bookId);
     if (expectedNumber != null && primary.number !== expectedNumber) throw new CrawlFailure(`Số chương lệch: cần ${expectedNumber}, nguồn trả ${primary.number ?? "không có"}.`, []);
     return primary;
   } catch (primaryError) {
     const host = safeHost(sourceUrl);
-    const isHongmengPrimary = isHongmengPiaotiaSource(host, sourceUrl) || isHongmengXswSource(sourceUrl);
+    const isHongmengPrimary = isHongmengPiaotiaSource(host, sourceUrl) || isHongmengXswSource(sourceUrl)
+      || host === "www.85novel.com"
+      || host === "www.xiaoshuoren.com";
     if (!isHongmengPrimary || expectedNumber == null) throw primaryError;
-    let backupUrl: string | null;
-    try { backupUrl = await backupChapterUrl(env, expectedNumber); }
-    catch (backupLookupError) {
-      throw new CrawlFailure(`Nguồn chính (${host}) lỗi: ${safeCrawlError(primaryError)}. Không truy vấn được mục lục backup 85novel cho chương ${expectedNumber}: ${safeCrawlError(backupLookupError)}`, [...crawlDiagnostics(primaryError), ...crawlDiagnostics(backupLookupError)]);
+
+    const candidates: Array<{ name: string; lookup: () => Promise<string | null> }> = [];
+    if (!isHongmengXswSource(sourceUrl)) candidates.push({ name: "XSW", lookup: async () => {
+      const result = await requestCrawlBridge(env, new URLSearchParams({ sourceChapter: "xsw", number: String(expectedNumber) }));
+      return typeof result.chapterUrl === "string" ? result.chapterUrl : null;
+    } });
+    if (host !== "www.85novel.com") candidates.push({ name: "85novel", lookup: () => backupChapterUrl(env, expectedNumber) });
+    if (host !== "www.xiaoshuoren.com") candidates.push({ name: "Xiaoshuoren", lookup: () => xiaoshuorenChapterUrl(env, expectedNumber) });
+    const errors = [`Nguồn chính (${host}): ${safeCrawlError(primaryError)}`];
+    const diagnostics = [...crawlDiagnostics(primaryError)];
+
+    for (const candidate of candidates) {
+      try {
+        const backupUrl = await candidate.lookup();
+        if (!backupUrl) {
+          errors.push(`${candidate.name}: chưa liệt kê chương ${expectedNumber}`);
+          continue;
+        }
+        console.warn("Hongmeng crawl source rejected; trying backup", { jobId, chapterNumber: expectedNumber, failedHost: host, backupHost: new URL(backupUrl).hostname, source: candidate.name, error: safeCrawlError(primaryError) });
+        const chapter = await crawlChapter(env, backupUrl, expectedNumber, bookId);
+        if (chapter.number !== expectedNumber) throw new CrawlFailure(`Backup lệch số chương: cần ${expectedNumber}, nguồn trả ${chapter.number ?? "không có"}.`);
+        return chapter;
+      } catch (backupError) {
+        errors.push(`${candidate.name}: ${safeCrawlError(backupError)}`);
+        diagnostics.push(...crawlDiagnostics(backupError));
+      }
     }
-    if (!backupUrl) throw new CrawlFailure(`${safeCrawlError(primaryError)} Backup 85novel chưa liệt kê chương ${expectedNumber}.`, crawlDiagnostics(primaryError));
-    console.warn("Primary crawl failed; using verified Hongmeng backup", { jobId, chapterNumber: expectedNumber, primaryHost: host, backupHost: "www.85novel.com", error: safeCrawlError(primaryError) });
-    try { return await crawlChapter(env, backupUrl, expectedNumber).then((chapter) => {
-      if (chapter.number !== expectedNumber) throw new CrawlFailure(`Backup lệch số chương: cần ${expectedNumber}, nguồn trả ${chapter.number ?? "không có"}.`);
-      return chapter;
-    }); }
-    catch (backupError) { throw new CrawlFailure(`Crawl chương ${expectedNumber} thất bại. Nguồn chính (${host}): ${safeCrawlError(primaryError)}. Nguồn backup (85novel): ${safeCrawlError(backupError)}`, [...crawlDiagnostics(primaryError), ...crawlDiagnostics(backupError)]); }
+    throw new CrawlFailure(`Crawl chương ${expectedNumber} thất bại. ${errors.join(". ")}`, diagnostics);
   }
 }
 
+async function validateHongmengChapterOrder(env: Env, bookId: string, chapterNumber: number, sourceText: string): Promise<void> {
+  if (chapterNumber <= 1) return;
+  const [previous] = await rest<Array<{ source_text: string | null }>>(
+    env,
+    `/rest/v1/chapters?book_id=eq.${bookId}&chapter_number=eq.${chapterNumber - 1}&select=source_text&limit=1`,
+  );
+  if (!previous?.source_text) return;
+
+  const lastPreviousParagraph = previous.source_text.split(/\n\s*\n+/).filter(Boolean).at(-1) ?? "";
+  const quotedAnchors = [...lastPreviousParagraph.matchAll(/[“"「『]([^”"」』]{4,80})[”"」』]/g)];
+  const anchor = quotedAnchors.at(-1)?.[1]?.trim();
+  if (!anchor) return;
+
+  const normalize = (value: string) => value.normalize("NFKC").replace(/[\s“”"「」『』，。！？、：；,.!?;:…]/g, "");
+  const normalizedAnchor = normalize(anchor);
+  const paragraphs = sourceText.split(/\n\s*\n+/).filter(Boolean);
+  const anchorIndex = paragraphs.findIndex((paragraph) => normalize(paragraph).includes(normalizedAnchor));
+  if (anchorIndex <= 0) return;
+
+  const precedingLength = paragraphs.slice(0, anchorIndex).join("\n\n").length;
+  // A chapter may quote the previous chapter naturally. Treat a deep hand-off
+  // point as suspicious, but do not try to rotate it: the source can interleave
+  // groups rather than provide one simple cyclic rotation. Failing closed is
+  // safer than saving a readable-length chapter in the wrong narrative order.
+  if (precedingLength < sourceText.length * 0.6) return;
+
+  throw new CrawlFailure(`Nguồn truyện trả chương ${chapterNumber} có điểm nối với chương trước nằm sâu ở đoạn ${anchorIndex + 1}/${paragraphs.length}; thứ tự nội dung không đáng tin nên đã dừng trước khi lưu/dịch.`, []);
+}
+
 async function selectFresherSource(env: Env, expectedNumber: number, primaryLatest: number | null, jobId: string) {
-  const xsw = await requestCrawlBridge(env, new URLSearchParams({ sourceChapter: "xsw", number: String(expectedNumber) })).catch((error) => {
-    console.warn("Hongmeng XSW lookup failed", { jobId, error: safeCrawlError(error) });
-    return null;
-  });
   try {
-    const [primary, backup] = await Promise.all([
+    const [primaryResult, backup85Result, backupXiaoshuorenResult, xswResult] = await Promise.allSettled([
       requestCrawlBridge(env, new URLSearchParams({ sourceLatest: "piaotia" })),
       requestCrawlBridge(env, new URLSearchParams({ backup: "hongmeng", latest: "1" })),
+      requestCrawlBridge(env, new URLSearchParams({ backup: "xiaoshuoren", latest: "1" })),
+      requestCrawlBridge(env, new URLSearchParams({ sourceChapter: "xsw", number: String(expectedNumber) })),
     ]);
-    const primaryLatestNumber = "latestNumber" in primary && typeof primary.latestNumber === "number" ? primary.latestNumber : primaryLatest ?? 0;
-    const backupLatestNumber = "latestNumber" in backup && typeof backup.latestNumber === "number" ? backup.latestNumber : 0;
-    const xswLatest = xsw && typeof xsw.latestNumber === "number" ? xsw.latestNumber : 0;
-    if (xswLatest >= Math.max(primaryLatestNumber, backupLatestNumber) && xswLatest >= expectedNumber && typeof xsw?.chapterUrl === "string") {
-      console.info("Hongmeng freshness check selected XSW", { jobId, expectedNumber, xswLatest, primaryLatestNumber, backupLatestNumber });
+    const primary = primaryResult.status === "fulfilled" ? primaryResult.value : null;
+    const backup85 = backup85Result.status === "fulfilled" ? backup85Result.value : null;
+    const backupXiaoshuoren = backupXiaoshuorenResult.status === "fulfilled" ? backupXiaoshuorenResult.value : null;
+    const xsw = xswResult.status === "fulfilled" ? xswResult.value : null;
+    if (primaryResult.status === "rejected") console.warn("Hongmeng primary latest lookup failed", { jobId, error: safeCrawlError(primaryResult.reason) });
+    if (backup85Result.status === "rejected") console.warn("Hongmeng 85novel latest lookup failed", { jobId, error: safeCrawlError(backup85Result.reason) });
+    if (backupXiaoshuorenResult.status === "rejected") console.warn("Hongmeng Xiaoshuoren latest lookup failed", { jobId, error: safeCrawlError(backupXiaoshuorenResult.reason) });
+    if (xswResult.status === "rejected") console.warn("Hongmeng XSW lookup failed", { jobId, error: safeCrawlError(xswResult.reason) });
+    const primaryLatestNumber = primary && "latestNumber" in primary && typeof primary.latestNumber === "number" ? primary.latestNumber : primaryLatest ?? 0;
+    const backup85LatestNumber = backup85 && "latestNumber" in backup85 && typeof backup85.latestNumber === "number" ? backup85.latestNumber : 0;
+    const backupXiaoshuorenLatestNumber = backupXiaoshuoren && "latestNumber" in backupXiaoshuoren && typeof backupXiaoshuoren.latestNumber === "number" ? backupXiaoshuoren.latestNumber : 0;
+    const xswLatestNumber = xsw && typeof xsw.latestNumber === "number" ? xsw.latestNumber : 0;
+
+    const newestAvailable = Math.max(primaryLatestNumber, backup85LatestNumber, backupXiaoshuorenLatestNumber, xswLatestNumber);
+    if (newestAvailable < expectedNumber || newestAvailable <= (primaryLatest ?? 0)) return null;
+    if (xswLatestNumber === newestAvailable && xsw && typeof xsw.chapterUrl === "string") {
+      console.info("Hongmeng freshness check selected XSW", { jobId, expectedNumber, xswLatestNumber, primaryLatestNumber, backup85LatestNumber, backupXiaoshuorenLatestNumber });
       return xsw.chapterUrl;
     }
-    if (primaryLatestNumber > (primaryLatest ?? 0)) {
-      const primaryUrl = await piaotiaChapterUrl(env, expectedNumber);
-      if (primaryUrl) {
-        console.info("Hongmeng primary Piaotia source is ahead", { jobId, expectedNumber, primaryLatestNumber, backupLatestNumber, selectedHost: "www.piaotia.com" });
-        return primaryUrl;
+
+    // Pick the freshest mirror that actually lists the next required chapter.
+    // In particular, resolve Piaotia from its index when the last saved 85novel
+    // page has no next link; otherwise the crawler incorrectly reports done.
+    if (backupXiaoshuorenLatestNumber === newestAvailable) {
+      const xiaoshuorenUrl = await xiaoshuorenChapterUrl(env, expectedNumber);
+      if (xiaoshuorenUrl) {
+        console.info("Hongmeng freshness check selected Xiaoshuoren", { jobId, expectedNumber, primaryLatestNumber, backup85LatestNumber, backupXiaoshuorenLatestNumber, selectedHost: "www.xiaoshuoren.com" });
+        return xiaoshuorenUrl;
       }
+      console.warn("Xiaoshuoren is freshest but does not expose the next expected chapter", { jobId, expectedNumber, primaryLatestNumber, backup85LatestNumber, backupXiaoshuorenLatestNumber });
     }
-    if (backupLatestNumber <= primaryLatestNumber) return null;
-    const backupUrl = await backupChapterUrl(env, expectedNumber);
-    if (!backupUrl) {
-      console.warn("Hongmeng backup is ahead but does not expose the next expected chapter", { jobId, expectedNumber, primaryLatestNumber, backupLatestNumber });
-      return null;
+    if (backup85LatestNumber === newestAvailable) {
+      const backupUrl = await backupChapterUrl(env, expectedNumber);
+      if (backupUrl) {
+        console.info("Hongmeng freshness check selected 85novel", { jobId, expectedNumber, primaryLatestNumber, backup85LatestNumber, backupXiaoshuorenLatestNumber, selectedHost: "www.85novel.com" });
+        return backupUrl;
+      }
+      console.warn("85novel is ahead but does not expose the next expected chapter", { jobId, expectedNumber, primaryLatestNumber, backup85LatestNumber, backupXiaoshuorenLatestNumber });
     }
-    console.info("Hongmeng backup is ahead of primary", { jobId, expectedNumber, primaryLatestNumber, backupLatestNumber, selectedHost: "www.85novel.com" });
-    return backupUrl;
+    if (primaryLatestNumber === newestAvailable) {
+      const piaotiaUrl = await piaotiaChapterUrl(env, expectedNumber);
+      if (piaotiaUrl) {
+        console.info("Hongmeng freshness check selected Piaotia", { jobId, expectedNumber, primaryLatestNumber, backup85LatestNumber, backupXiaoshuorenLatestNumber, selectedHost: "www.piaotia.com" });
+        return piaotiaUrl;
+      }
+      console.warn("Piaotia is freshest but does not expose the next expected chapter", { jobId, expectedNumber, primaryLatestNumber, backup85LatestNumber, backupXiaoshuorenLatestNumber });
+    }
+    return null;
   } catch (error) {
     console.warn("Hongmeng source freshness comparison failed; keeping primary", { jobId, expectedNumber, error: safeCrawlError(error) });
-    return typeof xsw?.latestNumber === "number" && xsw.latestNumber >= expectedNumber && typeof xsw.chapterUrl === "string" ? xsw.chapterUrl : null;
+    return null;
   }
 }
 
@@ -1616,6 +1733,11 @@ async function backupChapterUrl(env: Env, number: number) {
 }
 async function piaotiaChapterUrl(env: Env, number: number) {
   const payload = await requestCrawlBridge(env, new URLSearchParams({ sourceChapter: "piaotia", number: String(number) }));
+  return "chapterUrl" in payload && typeof payload.chapterUrl === "string" ? payload.chapterUrl : null;
+}
+
+async function xiaoshuorenChapterUrl(env: Env, number: number) {
+  const payload = await requestCrawlBridge(env, new URLSearchParams({ backup: "xiaoshuoren", number: String(number) }));
   return "chapterUrl" in payload && typeof payload.chapterUrl === "string" ? payload.chapterUrl : null;
 }
 
@@ -1642,11 +1764,8 @@ function isHongmengPiaotiaSource(host: string, sourceUrl: string | null) {
 function isHongmengXswSource(value: string | null) {
   try { const url = new URL(value ?? ""); return url.protocol === "https:" && ["m.xsw.tw", "www.xsw.tw"].includes(url.hostname) && /^\/1713265\/\d+\.html$/.test(url.pathname); } catch { return false; }
 }
-function isXswDirectoryUrl(value: string) {
+function isHongmengXswDirectoryUrl(value: string) {
   try { const url = new URL(value); return url.protocol === "https:" && ["m.xsw.tw", "www.xsw.tw"].includes(url.hostname) && /^\/1713265\/(?:page-\d+(?:-1)?\.html)?$/.test(url.pathname); } catch { return false; }
-}
-function isHongmengSource(value: string | null) {
-  return isHongmengXswSource(value) || isHongmengPiaotiaSource(safeHost(value), value) || (safeHost(value) === "www.85novel.com" && Boolean(value && /\/book\/2500946\/\d+\.html$/.test(new URL(value).pathname)));
 }
 function safeHost(value: string | null) { try { return value ? new URL(value).hostname : ""; } catch { return "invalid-url"; } }
 function crawlDiagnostics(error: unknown) { return error instanceof CrawlFailure ? error.diagnostics : []; }

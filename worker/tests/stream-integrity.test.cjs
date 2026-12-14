@@ -23,6 +23,22 @@ test("accepts a completed stream", async () => {
   const result = await read(sse(content, { choices: [{ finish_reason: "stop" }] }));
   assert.equal(result.incompleteReason, null);
 });
+test("parses an OpenAI Responses streaming result", async () => {
+  const result = await read(sse(
+    { type: "response.output_text.delta", delta: "Bản dịch Responses." },
+    { type: "response.completed", response: { status: "completed", usage: { input_tokens: 20, output_tokens: 8, total_tokens: 28 } } },
+  ));
+  assert.equal(result.content, "Bản dịch Responses.");
+  assert.equal(result.incompleteReason, null);
+  assert.equal(result.usage.totalTokens, 28);
+});
+test("rejects an incomplete Responses result", async () => {
+  const result = await read(sse(
+    { type: "response.output_text.delta", delta: "Bản dịch bị ngắt" },
+    { type: "response.completed", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage: { input_tokens: 20, output_tokens: 8, total_tokens: 28 } } },
+  ));
+  assert.match(result.incompleteReason, /max_output_tokens/);
+});
 test("rejects length finish even after content", async () => {
   const result = await read(sse(content, { choices: [{ finish_reason: "length" }] }));
   assert.match(result.incompleteReason, /length/);
