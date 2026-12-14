@@ -1859,7 +1859,7 @@ async function retry(env: Env, table: string, id: string, attempts: number, erro
   // terminal and require explicit recovery.
   const retryableTranslationFailure = table === "translation_jobs"
     && attempts < MAX_TRANSIENT_TRANSLATION_ATTEMPTS
-    && /AI stream|AI provider HTTP (?:408|409|429|5\d\d)|network|fetch|timeout|aborted/i.test(message);
+    && /AI stream|AI provider HTTP (?:408|409|429|5\d\d)|AI provider báo lỗi khi stream|overloaded|overload|temporarily unavailable|try again later|network|fetch|timeout|aborted/i.test(message);
   const retryableCrawlFailure = table === "crawl_jobs"
     && attempts < 3
     && /HTTP (?:408|425|429|5\d\d)|network|fetch|timeout|aborted|bridge timeout/i.test(message);
@@ -1872,8 +1872,11 @@ async function retry(env: Env, table: string, id: string, attempts: number, erro
   }
   if (retryableTranslationFailure) {
     const retryNumber = attempts;
-    const retryMessage = `Provider tạm gián đoạn; Worker sẽ tự thử lại lần ${retryNumber}/${MAX_TRANSIENT_TRANSLATION_ATTEMPTS - 1} từ checkpoint đã lưu.`;
-    await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date().toISOString(), locked_at: null, error_message: retryMessage }) });
+    // Provider overload is transient but immediate retries amplify the outage.
+    // Back off from 30s to 15m while resuming only the unfinished checkpoint.
+    const delayMs = Math.min(15 * 60_000, 30_000 * 2 ** Math.max(0, retryNumber - 1));
+    const retryMessage = `Provider tạm gián đoạn; Worker sẽ tự thử lại lần ${retryNumber}/${MAX_TRANSIENT_TRANSLATION_ATTEMPTS - 1} sau ${Math.ceil(delayMs / 1000)} giây từ checkpoint đã lưu.`;
+    await rest(env, `/rest/v1/${table}?id=eq.${id}`, { method: "PATCH", body: JSON.stringify({ status: "queued", next_run_at: new Date(Date.now() + delayMs).toISOString(), locked_at: null, error_message: retryMessage }) });
     await setCurrentTranslationChunkStatus(env, id, "queued", retryMessage);
     await setTranslationChapterStatus(env, id, "queued", retryMessage);
     return true;
