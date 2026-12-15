@@ -37,7 +37,23 @@ test("rejects an incomplete Responses result", async () => {
     { type: "response.output_text.delta", delta: "Bản dịch bị ngắt" },
     { type: "response.completed", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage: { input_tokens: 20, output_tokens: 8, total_tokens: 28 } } },
   ));
-  assert.match(result.incompleteReason, /max_output_tokens/);
+  assert.match(result.incompleteReason, /length/);
+});
+test("handles the actual response.incomplete event as a bounded length failure", async () => {
+  const result = await read(sse(
+    { type: "response.output_text.delta", delta: "Chưa xong" },
+    { type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage: { input_tokens: 20, output_tokens: 8, total_tokens: 28 } } },
+  ));
+  assert.equal(result.finishReason, "length");
+  assert.equal(result.usage.totalTokens, 28);
+});
+test("does not accept DONE without a completed event in Responses streams", async () => {
+  const result = await read(sse({ type: "response.output_text.delta", delta: "Chưa xong" }, "[DONE]"));
+  assert.match(result.incompleteReason, /ngắt/);
+});
+test("records failed Responses as failure, not as a missing terminal event", async () => {
+  const result = await read(sse({ type: "response.failed", response: { status: "failed", error: { code: "server_error" } } }));
+  assert.match(result.incompleteReason, /server_error/);
 });
 test("rejects length finish even after content", async () => {
   const result = await read(sse(content, { choices: [{ finish_reason: "length" }] }));

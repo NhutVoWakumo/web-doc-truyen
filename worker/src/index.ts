@@ -821,7 +821,7 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
   await rest(env, `/rest/v1/chapters?id=eq.${chapter.id}`, { method: "PATCH", body: JSON.stringify({ translation_status: "translating", translation_progress: Math.max(1, Math.round((cursor / sourceText.length) * 100)), translation_chunk_draft: null, translation_error: null, ...(!isRepair && cursor === 0 ? { translation_draft: null, translation_title: null } : {}) }) });
   // The setting is user-adjustable, but the SQL RPC has absolute ceilings.
   // This remains authoritative even if a request or Worker configuration is bad.
-  const requestLimit = clampLimit(settings?.daily_request_limit, limits.requestsPerDay, 1, 500);
+  const requestLimit = clampLimit(settings?.daily_request_limit, limits.requestsPerDay, 1, 2_147_483_647);
   const charLimit = clampLimit(settings?.daily_input_char_limit, limits.charsPerDay, 1_000, 5_000_000);
   // A nearly complete draft needs only the remaining Hanzi phrases repaired;
   // sending the whole source and draft again was expensive and often copied
@@ -902,7 +902,14 @@ async function processTranslationJob(env: Env, job: TranslationJob, translations
     await clearUnfinishedTranslationDraft(env, chapter, cursor, sourceText.length);
     throw new NonRetriableError("AI chạm giới hạn đầu ra (length). Đã giữ các phần hoàn tất; phần hiện tại chưa được lưu để tránh mất nội dung.");
   }
-  if (streamed.incompleteReason) throw new NonRetriableError(`${streamed.incompleteReason} Checkpoint chưa được lưu; hãy thử lại phần này.`);
+  if (streamed.incompleteReason) {
+    const message = `${streamed.incompleteReason} Checkpoint chưa được lưu; hãy thử lại phần này.`;
+    // An interrupted connection is transient, but is never a completed
+    // checkpoint. The bounded retry policy resumes exactly this source slice.
+    if (streamed.incompleteReason === "Stream AI bị ngắt trước tín hiệu hoàn tất."
+      || /^AI provider báo lỗi khi stream:.*(?:overload|temporarily unavailable|try again later)/i.test(streamed.incompleteReason)) throw new Error(message);
+    throw new NonRetriableError(message);
+  }
   if (!raw) throw new Error("AI provider không trả bản dịch.");
   let checkpoint: ReturnType<typeof parseStreamingTranslation>;
   try {
@@ -1400,7 +1407,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
       const chunk = JSON.parse(data) as {
         type?: string;
         delta?: unknown;
-        response?: { status?: string; incomplete_details?: { reason?: string } | null; usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } | null };
+        response?: { status?: string; error?: { message?: string; code?: string } | null; incomplete_details?: { reason?: string } | null; usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number } | null };
         choices?: Array<{
           delta?: { content?: unknown; reasoning?: unknown; reasoning_content?: unknown };
           message?: { content?: unknown };
@@ -1421,7 +1428,7 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
           tokenSinceHeartbeat = true;
           if (!receivedFirstToken) { receivedFirstToken = true; console.info("AI Responses stream received first token"); }
         }
-        if (chunk.type === "response.completed") {
+        if (["response.completed", "response.incomplete", "response.failed"].includes(chunk.type)) {
           const status = chunk.response?.status;
           const reason = chunk.response?.incomplete_details?.reason;
           if (chunk.response?.usage) usage = {
@@ -1429,8 +1436,13 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
             completion_tokens: chunk.response.usage.output_tokens,
             total_tokens: chunk.response.usage.total_tokens,
           };
-          if (status === "incomplete" || reason) finishReason = reason ?? "incomplete";
-          else finishReason = "stop";
+          if (chunk.type === "response.failed" || status === "failed") {
+            providerError = `Responses thất bại${chunk.response?.error?.code ? ` (${chunk.response.error.code})` : ""}.`;
+            return true;
+          }
+          if (chunk.type === "response.incomplete" || status === "incomplete" || reason) finishReason = reason === "max_output_tokens" ? "length" : reason ?? "incomplete";
+          else if (status === "completed") finishReason = "stop";
+          else finishReason = "unknown_status";
           terminalDeadline = Date.now() + AI_STREAM_USAGE_GRACE_MS;
         }
         return Boolean(finishReason && usage);
@@ -1522,7 +1534,8 @@ async function readOpenAIStream(response: Response, onProgress: (partial: string
   }
   const incompleteReason = providerError ? `AI provider báo lỗi khi stream: ${providerError.slice(0, 200)}.`
     : unfinishedTranslationReason(finishReason)
-      ?? (sawSseData && !finishReason && !sawDone ? "Stream AI bị ngắt trước tín hiệu hoàn tất." : null);
+      ?? (sawSseData && !finishReason && (responsesProtocol || !sawDone) ? "Stream AI bị ngắt trước tín hiệu hoàn tất." : null);
+  if (incompleteReason) console.warn("AI stream ended without a valid completion", { protocol: responsesProtocol ? "responses" : "chat", finishReason, sawDone, outputChars: content.length, providerError: Boolean(providerError) });
   if (content.length > lastReported && !incompleteReason) await onProgress(content);
   if (!content && !incompleteReason) {
     if (finishReason === "content_filter") {
@@ -1859,7 +1872,7 @@ async function retry(env: Env, table: string, id: string, attempts: number, erro
   // terminal and require explicit recovery.
   const retryableTranslationFailure = table === "translation_jobs"
     && attempts < MAX_TRANSIENT_TRANSLATION_ATTEMPTS
-    && /AI stream|AI provider HTTP (?:408|409|429|5\d\d)|AI provider báo lỗi khi stream|overloaded|overload|temporarily unavailable|try again later|network|fetch|timeout|aborted/i.test(message);
+    && /AI stream|Stream AI bị ngắt trước tín hiệu hoàn tất|AI provider HTTP (?:408|409|429|5\d\d)|AI provider báo lỗi khi stream|overloaded|overload|temporarily unavailable|try again later|network|fetch|timeout|aborted/i.test(message);
   const retryableCrawlFailure = table === "crawl_jobs"
     && attempts < 3
     && /HTTP (?:408|425|429|5\d\d)|network|fetch|timeout|aborted|bridge timeout/i.test(message);
