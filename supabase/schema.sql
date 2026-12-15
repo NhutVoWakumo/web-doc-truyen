@@ -257,7 +257,7 @@ create index if not exists crawl_jobs_claim_idx on public.crawl_jobs (status, ne
 create table if not exists public.app_settings (
   owner_id uuid primary key references auth.users(id) on delete cascade,
   ai_model text,
-  daily_request_limit integer not null default 12 check (daily_request_limit between 1 and 500),
+  daily_request_limit integer not null default 12 check (daily_request_limit >= 1),
   daily_input_char_limit integer not null default 120000 check (daily_input_char_limit between 1000 and 5000000),
   translations_per_cron integer not null default 1 check (translations_per_cron between 1 and 5),
   translation_mode text not null default 'window' check (translation_mode in ('window', 'continuous')),
@@ -274,7 +274,7 @@ alter table public.app_settings add column if not exists translation_mode text n
 alter table public.app_settings add column if not exists prefetch_chapters integer not null default 2;
 alter table public.app_settings drop constraint if exists app_settings_translations_per_cron_check;
 do $$ begin
-  alter table public.app_settings add constraint app_settings_daily_request_limit_check check (daily_request_limit between 1 and 500);
+  alter table public.app_settings add constraint app_settings_daily_request_limit_check check (daily_request_limit >= 1);
 exception when duplicate_object then null;
 end $$;
 do $$ begin
@@ -524,7 +524,7 @@ declare reserved boolean := false;
 begin
   -- Absolute ceilings remain even if a Worker variable is set incorrectly.
   if p_input_chars < 1 or p_input_chars > least(greatest(p_chapter_limit, 1), 100000) then return false; end if;
-  if p_request_limit < 1 or p_request_limit > 500 or p_char_limit < p_input_chars or p_char_limit > 5000000 then return false; end if;
+  if p_request_limit < 1 or p_char_limit < p_input_chars or p_char_limit > 5000000 then return false; end if;
   insert into public.ai_daily_usage as usage (owner_id, usage_date, request_count, input_chars)
   values (p_owner_id, timezone('Asia/Ho_Chi_Minh', now())::date, 1, p_input_chars)
   on conflict (owner_id, usage_date) do update

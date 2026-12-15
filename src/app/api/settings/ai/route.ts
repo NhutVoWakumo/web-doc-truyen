@@ -3,7 +3,8 @@ import { NextRequest, NextResponse } from "next/server";
 
 const DEFAULT_REQUEST_LIMIT = 12;
 const DEFAULT_CHAR_LIMIT = 120_000;
-const MAX_REQUEST_LIMIT = 500;
+// Supabase stores this setting as a PostgreSQL integer; retain only its type limit.
+const MAX_REQUEST_LIMIT = 2_147_483_647;
 const MIN_CHAR_LIMIT = 1_000;
 const MAX_CHAR_LIMIT = 5_000_000;
 const DEFAULT_TRANSLATIONS_PER_CRON = 1;
